@@ -13,11 +13,15 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <lodepng.h>
+#include <cstdlib>
+
 namespace application {
 
     struct Vertex { // создаем собственный составной тип данных с названием
         float position[3]; // Координаты вершины X, Y, Z
         float normal[3];   // Компоненты нормали NX, NY, NZ
+        float uv[2];       // Текстурные координаты U и V
     };
 
     constexpr Vertex vertices[] = { // значение можно вычислить во время компиляции; тип элементов массива; название массива; компилятор сам определит кол-во эл-ов
@@ -147,10 +151,45 @@ namespace application {
                 vertices_with_normals[index].normal[1] = ny;
                 vertices_with_normals[index].normal[2] = nz;
 
+                // Вычисляем текстурные координаты вершины
+                vertices_with_normals[index].uv[0] =
+                    (vertices_with_normals[index].position[0] + 1.0f) / 2.0f;
+
+                vertices_with_normals[index].uv[1] =
+                    (1.0f - vertices_with_normals[index].position[1]) / 2.0f;
+
                 expanded_indices[index] = static_cast<uint32_t>(index);
             }
         }
     }
+
+    // Максимальное количество используемых текстур
+    constexpr uint32_t TEXTURE_COUNT = 3;
+
+    // Ресурсы одной текстуры
+    struct TextureGpu {
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VmaAllocation allocation = nullptr;
+        VkSampler sampler = VK_NULL_HANDLE;
+    };
+
+    // Массив текстур
+    std::array<TextureGpu, TEXTURE_COUNT> textures{};
+
+    // Наборы дескрипторов для разных материалов
+    std::array<VkDescriptorSet, TEXTURE_COUNT> vk_model_texture_sets{};
+
+    // Количество одновременно рисуемых моделей
+    constexpr uint32_t MODEL_COUNT = 3;
+
+    // Выбранная текстура для каждой модели
+    std::array<int, MODEL_COUNT> selected_textures = { 0, 1, 2 };
+
+    // Параметры анимированного сэмплирования
+    bool sampling_effect_enabled = true;
+    float sampling_effect_time = 0.0f;
+    float sampling_effect_speed = 1.0f;
 
 	VkBuffer vk_vertex_buffer = VK_NULL_HANDLE; // создаём переменную типа VkBuffer с названием vk_vertex_buffer; пока буфер не создан, переменная не содержит действительного дескриптора буфера
 	VmaAllocation vk_vertex_buffer_allocation = nullptr; // тип, предоставляемый библиотекой Vulkan Memory Allocator (позволяет управлять выделенной для него памятью); объект, через который VMA управляет выделенной памятью; пока никакая память не выделена
@@ -169,9 +208,14 @@ namespace application {
     VkBuffer vk_spot_lights_buffer = VK_NULL_HANDLE;
     VmaAllocation vk_spot_lights_buffer_allocation = nullptr;
 
-    // Буфер данных модели
-    VkBuffer vk_model_uniform_buffer = VK_NULL_HANDLE;
-    VmaAllocation vk_model_uniform_buffer_allocation = nullptr;
+    // Динамический Uniform Buffer моделей
+    VkBuffer vk_buffer_model_uniforms = VK_NULL_HANDLE;
+    VmaAllocation vk_buffer_model_uniforms_allocation = nullptr;
+    uint8_t* vk_buffer_model_uniforms_memory = nullptr;
+    VkDeviceSize vk_buffer_model_uniforms_sizeof = 0;
+
+    // Максимальное количество моделей
+    constexpr uint32_t MAX_MODELS = 1024;
 
     VkShaderModule vk_vertex_shader = VK_NULL_HANDLE;
     VkShaderModule vk_fragment_shader = VK_NULL_HANDLE;
@@ -226,6 +270,16 @@ namespace application {
         // Коэффициент блеска материала
         float alpha;
     };
+
+    // Push-константы для управления текстурным эффектом
+    struct PushConstants {
+        bool shader_flag;
+        uint8_t padding[3]{};
+        float time;
+    };
+
+    static_assert(sizeof(PushConstants) == 8);
+    static_assert(offsetof(PushConstants, time) == 4);
 
     // Структура точечного источника для Storage Buffer
     struct alignas(16) PointLightGpu {
@@ -356,12 +410,12 @@ namespace application {
     // откуда брать данные вершин и как переходить от одной вершины к следующей
     constexpr VkVertexInputBindingDescription vertex_binding{ //структура Vulkan, описывающая источник вершинных данных
         .binding = 0, // задаём номер привязки источника вершинных данных
-        .stride = sizeof(Vertex), // шаг; указываем, что следующая вершина начинается через 24 байт
+        .stride = sizeof(Vertex), // шаг; указываем, что следующая вершина начинается через 32 байт
         .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, // данные переходят к следующей вершине при обработке очередной вершины
     };
 
     // какие именно данные находятся внутри одной вершины и как их интерпретировать
-    // Описываем два атрибута каждой вершины
+    // Описываем три атрибута каждой вершины
     constexpr VkVertexInputAttributeDescription vertex_attributes[] = {
         {
             .location = 0, // координаты позиции
@@ -374,6 +428,12 @@ namespace application {
 			.binding = 0,
             .format = VK_FORMAT_R32G32B32_SFLOAT,
             .offset = offsetof(Vertex, normal),
+        },
+        {
+            .location = 2, // Текстурные координаты
+            .binding = 0,
+            .format = VK_FORMAT_R32G32_SFLOAT,
+            .offset = offsetof(Vertex, uv),
         },
     };
 
@@ -598,7 +658,7 @@ namespace application {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
             .vertexBindingDescriptionCount = 1,
             .pVertexBindingDescriptions = &vertex_binding,
-            .vertexAttributeDescriptionCount = 2,
+            .vertexAttributeDescriptionCount = 3,
             .pVertexAttributeDescriptions = vertex_attributes,
         };
 
@@ -672,11 +732,20 @@ namespace application {
             vk_model_descriptor_set_layout,
         };
 
-        // Графический конвейер использует два набора дескрипторов
+        // Определяем область push-констант для фрагментного шейдера
+        const VkPushConstantRange sampling_push_constant_range{
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+            .offset = 0,
+            .size = sizeof(PushConstants),
+        };
+
+        // Описываем компоновку графического конвейера
         const VkPipelineLayoutCreateInfo pipeline_layout_info{
             .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
             .setLayoutCount = 2,
             .pSetLayouts = descriptor_layouts,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &sampling_push_constant_range,
         };
 
         if (vkCreatePipelineLayout(
@@ -729,6 +798,444 @@ namespace application {
 	bool initialize() {
         auto& context = graphics::internal::context;
 
+        // Пути к изображениям
+        const char* texture_paths[TEXTURE_COUNT] = {
+            "textures/example.png",
+            "textures/mountain.png",
+            "textures/fire.png"
+        };
+
+        // Общий staging-буфер для загрузки всех текстур
+        VkBuffer vk_buffer_staging = VK_NULL_HANDLE;
+        VmaAllocation vk_buffer_staging_allocation = nullptr;
+        uint8_t* vk_buffer_staging_memory = nullptr;
+
+        // Текущее смещение внутри общего staging-буфера
+        VkDeviceSize vk_buffer_staging_offset = 0;
+
+        // Размер общего staging-буфера: 128 МиБ
+        const VkDeviceSize staging_buffer_size = 128 * 1024 * 1024;
+
+        // Описываем staging-буфер
+        const VkBufferCreateInfo staging_buffer_info{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = staging_buffer_size,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+
+        // Параметры выделения памяти staging-буфера
+        const VmaAllocationCreateInfo staging_buffer_allocation_info{
+            .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                     VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+            .usage = VMA_MEMORY_USAGE_AUTO,
+        };
+
+        // Создаём буфер и выделяем память
+        if (vmaCreateBuffer(
+            context.allocator,
+            &staging_buffer_info,
+            &staging_buffer_allocation_info,
+            &vk_buffer_staging,
+            &vk_buffer_staging_allocation,
+            nullptr
+        ) != VK_SUCCESS) {
+            std::cerr << "Failed to create and allocate Vulkan staging buffer\n";
+            return false;
+        }
+
+        // Получаем указатель на память staging-буфера
+        if (vmaMapMemory(
+            context.allocator,
+            vk_buffer_staging_allocation,
+            (void**)&vk_buffer_staging_memory
+        ) != VK_SUCCESS) {
+            std::cerr << "Failed to map staging buffer memory\n";
+
+            vmaDestroyBuffer(
+                context.allocator,
+                vk_buffer_staging,
+                vk_buffer_staging_allocation
+            );
+
+            return false;
+        }
+
+        // Загружаем каждую текстуру
+        for (uint32_t i = 0; i < TEXTURE_COUNT; ++i) {
+
+            // Получаем ресурсы текущей текстуры
+            TextureGpu& current_texture = textures[i];
+
+            // Используем существующий код Vulkan для текущего изображения
+            VkImage& vk_image = current_texture.image;
+            VkImageView& vk_image_view = current_texture.view;
+            VmaAllocation& vk_image_allocation = current_texture.allocation;
+            VkSampler& vk_image_sampler = current_texture.sampler;
+
+            // Размеры загружаемого изображения
+            uint32_t width = 0;
+            uint32_t height = 0;
+
+            // Указатель на массив пикселей
+            uint8_t* pixels = nullptr;
+
+            // Загружаем и декодируем PNG в формат RGBA8
+            if (lodepng_decode32_file(
+                &pixels,
+                &width,
+                &height,
+                texture_paths[i]
+            ) != 0) {
+                std::cerr << "Failed to decode PNG image file\n";
+                return false;
+            }
+
+            // Проверяем результат загрузки
+            std::cout << "Texture loaded: "
+                << width << " x " << height << '\n';
+
+            // Создаём двумерное изображение в формате RGBA8
+            const VkImageCreateInfo image_info{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                .imageType = VK_IMAGE_TYPE_2D,
+                .format = VK_FORMAT_R8G8B8A8_UNORM,
+                .extent = {
+                    .width = width,
+                    .height = height,
+                    .depth = 1,
+                },
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = VK_SAMPLE_COUNT_1_BIT,
+                .tiling = VK_IMAGE_TILING_OPTIMAL, // Расположение в памяти должно быть оптимальным для GPU
+                .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | // Изображение будет использоваться как цель для копирования
+						 VK_IMAGE_USAGE_SAMPLED_BIT, // а затем как текстура для сэмплирования в шейдере
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, // Начальное состояние изображение на GPU
+
+            };
+
+            // Выделяем память для изображения на GPU
+            const VmaAllocationCreateInfo image_allocation_info{
+                .usage = VMA_MEMORY_USAGE_GPU_ONLY,
+            };
+
+            VmaAllocationInfo image_allocation_result{};
+
+            if (vmaCreateImage(
+                context.allocator,
+                &image_info,
+                &image_allocation_info,
+                &vk_image,
+                &vk_image_allocation,
+                &image_allocation_result
+            ) != VK_SUCCESS) {
+                std::cerr << "Failed to create and allocate Vulkan image\n";
+                return false;
+            }
+
+            // Создаём представление изображения
+            const VkImageViewCreateInfo image_view_info{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                .image = vk_image, // для какого изображения создаётся представление
+                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                .format = VK_FORMAT_R8G8B8A8_UNORM,
+                .subresourceRange = { // Описывает диапазон подобластей изображения, к которым будет обращаться VkImageView
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+					.baseMipLevel = 0, // Индекс первого уровня MIP-уровня
+					.levelCount = 1, // Количество MIP-уровней
+                    .baseArrayLayer = 0, // Индекс начала слоя в массиве изображений
+					.layerCount = 1, // Количество элементов в массиве изображений, которое может адресовать слайс
+                },
+            };
+
+            if (vkCreateImageView(
+                context.device,
+                &image_view_info, // Адрес структуры с параметрами
+                nullptr,
+                &vk_image_view // Адрес переменной, куда записывается созданный дескриптор представления
+            ) != VK_SUCCESS) {
+                std::cerr << "Failed to create Vulkan image view\n";
+                return false;
+            }
+
+            // Настраиваем сэмплирование текстуры
+            const VkSamplerCreateInfo image_sampler_info{
+                .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+				.magFilter = VK_FILTER_LINEAR, // Фильтрация при увеличении текстуры; интерполяция между соседними пикселями
+				.minFilter = VK_FILTER_LINEAR, // Фильтрация при уменьшении текстуры
+				.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST, // Режим фильтрации MIP-уровней; ближайший MIP-уровень
+                .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            };
+
+            if (vkCreateSampler(
+                context.device,
+                &image_sampler_info,
+                nullptr,
+                &vk_image_sampler
+            ) != VK_SUCCESS) {
+                std::cerr << "Failed to create Vulkan sampler\n";
+                return false;
+            }
+
+            // Размер изображения в байтах: RGBA8 содержит 4 байта на пиксель
+            const VkDeviceSize image_size =
+                static_cast<VkDeviceSize>(width) * height * 4;
+
+            // Смещение текущего изображения в общем staging-буфере
+            VkDeviceSize vk_image_host_memory_offset;
+
+            // Проверяем, помещается ли изображение в staging-буфер
+            if (
+                vk_buffer_staging_offset > staging_buffer_size ||
+                image_size > image_allocation_result.size ||
+                image_allocation_result.size >
+                staging_buffer_size - vk_buffer_staging_offset
+                ) {
+                std::cerr << "Not enough staging buffer memory\n";
+                std::free(pixels);
+                return false;
+            }
+
+            // Запоминаем смещение текущего изображения
+            vk_image_host_memory_offset = vk_buffer_staging_offset;
+
+            // Копируем пиксели в staging-буфер с текущего смещения
+            std::memcpy(
+                vk_buffer_staging_memory + vk_buffer_staging_offset,
+                pixels,
+                image_size
+            );
+
+            // Сдвигаем указатель свободной области для следующей текстуры
+            vk_buffer_staging_offset += image_allocation_result.size;
+
+            // Делаем записанные данные доступными GPU
+            vmaFlushAllocation(
+                context.allocator,
+                vk_buffer_staging_allocation,
+                vk_image_host_memory_offset,
+                image_size
+            );
+
+            // Исходный массив пикселей больше не нужен
+            std::free(pixels);
+            pixels = nullptr;
+
+            // Создаём отдельный пул команд для однократного копирования
+            const VkCommandPoolCreateInfo command_pool_info{
+                .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+				.queueFamilyIndex = context.graphics_queue_index, // Индекс графической очереди, в которую будут отправляться команды
+            };
+
+            VkCommandPool vk_command_pool = VK_NULL_HANDLE;
+
+            if (vkCreateCommandPool(
+                context.device,
+                &command_pool_info,
+                nullptr,
+                &vk_command_pool
+            ) != VK_SUCCESS) {
+                std::cerr << "Failed to create command pool\n";
+                return false;
+            }
+
+            // Выделяем один командный буфер из пула
+            const VkCommandBufferAllocateInfo command_buffer_info{
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                .commandPool = vk_command_pool, // Из какого пула создаем буфер команд
+				.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, // Уровень командного буфера: главный/первичный
+                .commandBufferCount = 1, // Выделить из пула кол-во буферов команд
+            };
+
+            VkCommandBuffer oneshot_command_buffer = VK_NULL_HANDLE;
+
+            if (vkAllocateCommandBuffers(
+                context.device,
+                &command_buffer_info,
+                &oneshot_command_buffer
+            ) != VK_SUCCESS) {
+                std::cerr << "Failed to allocate command buffer\n";
+                return false;
+            }
+
+            // Командный буфер будет выполнен один раз
+            const VkCommandBufferBeginInfo oneshot_begin{
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, // Командный буфер будет выполнен один раз
+            };
+
+            if (vkBeginCommandBuffer(
+                oneshot_command_buffer,
+                &oneshot_begin
+            ) != VK_SUCCESS) {
+                std::cerr << "Failed to begin command buffer\n";
+                return false;
+            }
+
+            // Переводим изображение в состояние для копирования
+            const VkImageMemoryBarrier undef_to_transfer{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+				.srcAccessMask = 0, // До барьера доступ к памяти не требуется
+				.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, // После барьера запись становится доступной
+				.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, // Старое состояние изображения: неопределённое
+				.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, // Переводим изображение в состояние для копирования
+				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, // Не передаем изображение между семействами очередей
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				.image = vk_image, // Указываем, для какого изображения создаём барьер
+				.subresourceRange = { // Описываем диапазон подобластей изображения, к которым будет применяться барьер
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            };
+
+            // Устанавливаем барьер памяти в самом начале конвейера и ждем когда стадия копирования станет доступна
+            vkCmdPipelineBarrier(
+                oneshot_command_buffer,
+                /* srcStageMask */ VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                /* dstStageMask */ VK_PIPELINE_STAGE_TRANSFER_BIT,
+                /* dependencyFlags */ 0,
+                /* VkMemoryBarrier[] */ 0, nullptr,
+                /* VkBufferMemoryBarrier[] */ 0, nullptr,
+                /* VkImageMemoryBarrier[] */ 1, &undef_to_transfer
+            );
+
+            // Описываем область копирования изображения
+            const VkBufferImageCopy image_copy_region{
+                .bufferOffset = vk_image_host_memory_offset, // смещение в байтах внутри staging-буфера
+				.bufferRowLength = 0, // 0 означает, что строки пикселей идут подряд без пропусков
+                .bufferImageHeight = 0,
+				.imageSubresource = { // Какую часть изображения копируем
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .mipLevel = 0,
+					.baseArrayLayer = 0, // Начальный слой в массиве изображений
+                    .layerCount = 1,
+                },
+				.imageOffset = {0, 0, 0}, // Смещение в пикселях внутри изображения
+                .imageExtent = {width, height, 1}, // Размер копируемой области
+            };
+
+            // Копируем пиксели из staging buffer в изображение GPU
+            vkCmdCopyBufferToImage(
+                oneshot_command_buffer, // Командный буфер, в который записываем команду для GPU
+                vk_buffer_staging, // Откуда читаем пиксели
+                vk_image, // Куда записываем пиксели
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, // Состояние изображения, подходящее для копирования в него
+                1, // Количество описываемых областей копирования
+                &image_copy_region // Адрес структуры с параметрами области копирования
+            );
+
+            // Переводим изображение из состояния для копирования в состояние для чтения из шейдера
+            const VkImageMemoryBarrier transfer_to_sampled{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, // До барьера ждем запись в память изображения
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT, // После барьера чтение из шейдера
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, // Изображение подготовлено для получения данных при копировании
+                .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, // Переводим изображение в состояние, предназначенное для чтения шейдером
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = vk_image,
+                .subresourceRange = {
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            };
+
+            // Устанавливаем барьер памяти для перевода изображения в состояние, подходящее для чтения шейдером
+            // Сначала ждем завершение стадии копирования
+            vkCmdPipelineBarrier(
+                oneshot_command_buffer,
+                /* srcStageMask */ VK_PIPELINE_STAGE_TRANSFER_BIT,
+                /* dstStageMask */ VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                0,
+                0, nullptr,
+                0, nullptr,
+                1, &transfer_to_sampled
+            );
+
+            // Завершаем запись команд
+            if (vkEndCommandBuffer(oneshot_command_buffer) != VK_SUCCESS) {
+                std::cerr << "Failed to end command buffer\n";
+                return false;
+            }
+
+            // Далее отправляем GPU все подготовленные команды и ждём их выполнения
+            // Создаём fence (барьер для CPU, а не для GPU) для ожидания завершения копирования
+            // Сигнал, что GPU завершил отправленные команды
+            VkFence oneshot_fence = VK_NULL_HANDLE;
+
+            const VkFenceCreateInfo oneshot_fence_info{
+                .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            };
+
+            if (vkCreateFence(
+                context.device,
+                &oneshot_fence_info,
+                nullptr,
+                &oneshot_fence
+            ) != VK_SUCCESS) {
+                std::cerr << "Failed to create fence\n";
+                return false;
+            }
+
+            // Отправляем командный буфер в графическую очередь GPU
+            const VkSubmitInfo oneshot_submit_info{
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                .commandBufferCount = 1,
+                .pCommandBuffers = &oneshot_command_buffer, // Передаём адрес командного буфера
+            };
+
+            // Отправляем команды GPU
+            if (vkQueueSubmit(
+                context.graphics_queue,
+                1,
+                &oneshot_submit_info,
+                oneshot_fence
+            ) != VK_SUCCESS) {
+                std::cerr << "Failed to submit upload commands\n";
+                return false;
+            }
+
+            // Ждём завершения всех команд копирования
+            if (vkWaitForFences(
+                context.device,
+                1,
+                &oneshot_fence,
+                VK_TRUE, // Ждем пока выполнятся все команды
+                UINT64_MAX // Ждем до "бесконечности"
+            ) != VK_SUCCESS) {
+                std::cerr << "Failed to wait for texture upload\n";
+                return false;
+            }
+
+            // Уничтожаем временные ресурсы после завершения копирования
+            vkDestroyFence(context.device, oneshot_fence, nullptr);
+            vkDestroyCommandPool(context.device, vk_command_pool, nullptr);
+
+            std::cout << "Texture uploaded to GPU\n";
+        }
+
+        // Все текстуры загружены, staging-буфер больше не нужен
+        vmaUnmapMemory(
+            context.allocator,
+            vk_buffer_staging_allocation
+        );
+
+        // Освобождаем общий staging-буфер
+        vmaDestroyBuffer(
+            context.allocator,
+            vk_buffer_staging,
+            vk_buffer_staging_allocation
+        );
+
         // Генерируем нормали до создания вершинного буфера
         generateVertexNormals();
 
@@ -739,101 +1246,285 @@ namespace application {
         const std::size_t index_data_size =
             expanded_indices.size() * sizeof(uint32_t);
 
+        // Создаём вершинный буфер в памяти GPU
         const VkBufferCreateInfo vertex_buffer_info{
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             .size = vertex_data_size,
-            .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, // Для чего будет использоваться буфер
-            .sharingMode = VK_SHARING_MODE_EXCLUSIVE, // Режим владения буфером очередями GPU
+            .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                     VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         };
 
-        const VmaAllocationCreateInfo vertex_allocation_info{
-            .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
-                     VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+        // Память для вершин и индексов выделяем на GPU
+        const VmaAllocationCreateInfo gpu_allocation_info{
             .usage = VMA_MEMORY_USAGE_AUTO,
         };
 
-		if (vmaCreateBuffer( // создаем буфер для хранения вершин; функция возвращает VK_SUCCESS, если буфер создан успешно
+        if (vmaCreateBuffer(
             context.allocator,
             &vertex_buffer_info,
-            &vertex_allocation_info,
+            &gpu_allocation_info,
             &vk_vertex_buffer,
             &vk_vertex_buffer_allocation,
             nullptr
         ) != VK_SUCCESS) {
+            std::cerr << "Failed to create GPU vertex buffer\n";
             return false;
         }
 
-        VmaAllocationInfo allocation_info{}; // получили информацию о выделенной памяти, включая указатель на неё
-        vmaGetAllocationInfo(
-            context.allocator,
-            vk_vertex_buffer_allocation,
-            &allocation_info
-        );
-
-        // Копируем все вершины с нормалями в вершинный буфер
-		std::memcpy( 
-            allocation_info.pMappedData,
-            vertices_with_normals.data(),
-            vertex_data_size
-        );
-
-		vmaFlushAllocation( // Обеспечиваем видимость записанных CPU данных для GPU
-            context.allocator,
-            vk_vertex_buffer_allocation,
-            0,
-            VK_WHOLE_SIZE
-        );
-
+        // Создаём индексный буфер в памяти GPU
         const VkBufferCreateInfo index_buffer_info{
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .size = index_data_size, // 60 индексов * 4 байта = 240 байт (занимают все индексы) размер буфера в байтах; sizeof возвращает размер в байтах, занимаемый объектом или типом данных; в данном случае, размер массива indices
-            .usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT, // для чего будет использоваться буфер
+            .size = index_data_size,
+            .usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                     VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         };
 
-        const VmaAllocationCreateInfo index_allocation_info{
-            .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | // просим VMA предоставить отображённый в адресное пространство CPU участок памяти
-                     VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT, // сообщаем, что CPU будет последовательно записывать данные.
-            .usage = VMA_MEMORY_USAGE_AUTO, // VMA выбирает подходящий тип памяти
-        };
-
-        if (vmaCreateBuffer( // создаем Vulkan-буфер и выделяем для него память
+        if (vmaCreateBuffer(
             context.allocator,
             &index_buffer_info,
-            &index_allocation_info,
+            &gpu_allocation_info,
             &vk_index_buffer,
             &vk_index_buffer_allocation,
             nullptr
         ) != VK_SUCCESS) {
-            vmaDestroyBuffer(
-                context.allocator,
-                vk_vertex_buffer,
-                vk_vertex_buffer_allocation
-            );
-            vk_vertex_buffer = VK_NULL_HANDLE;
-            vk_vertex_buffer_allocation = nullptr;
+            std::cerr << "Failed to create GPU index buffer\n";
             return false;
         }
 
-        VmaAllocationInfo index_allocation{};
+        // Вычисляем смещения данных в промежуточном буфере
+        const VkDeviceSize vertices_offset = 0;
+        const VkDeviceSize indices_offset =
+            (static_cast<VkDeviceSize>(vertex_data_size) + 3) &
+            ~VkDeviceSize(3);
 
-        vmaGetAllocationInfo( // получаем информацию о памяти
+        const VkDeviceSize geometry_staging_size =
+            indices_offset + index_data_size;
+
+        // Создаём staging buffer для вершин и индексов
+        VkBuffer geometry_staging_buffer = VK_NULL_HANDLE;
+        VmaAllocation geometry_staging_allocation = nullptr;
+        uint8_t* geometry_staging_memory = nullptr;
+
+        const VkBufferCreateInfo geometry_staging_info{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = geometry_staging_size,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+
+        const VmaAllocationCreateInfo geometry_staging_buffer_allocation_info{
+            .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+            .usage = VMA_MEMORY_USAGE_AUTO,
+        };
+
+        if (vmaCreateBuffer(
             context.allocator,
-            vk_index_buffer_allocation,
-            &index_allocation
+            &geometry_staging_info,
+            &geometry_staging_buffer_allocation_info,
+            &geometry_staging_buffer,
+            &geometry_staging_allocation,
+            nullptr
+        ) != VK_SUCCESS) {
+            std::cerr << "Failed to create geometry staging buffer\n";
+            return false;
+        }
+
+        // Получаем доступ к памяти staging buffer
+        if (vmaMapMemory(
+            context.allocator,
+            geometry_staging_allocation,
+            (void**)&geometry_staging_memory
+        ) != VK_SUCCESS) {
+            std::cerr << "Failed to map geometry staging buffer\n";
+            return false;
+        }
+
+        // Копируем вершины в промежуточный буфер
+        std::memcpy(
+            geometry_staging_memory + vertices_offset,
+            vertices_with_normals.data(),
+            vertex_data_size
         );
 
-        std::memcpy( // копируем индексы
-            index_allocation.pMappedData,
+        // Копируем индексы в тот же промежуточный буфер
+        std::memcpy(
+            geometry_staging_memory + indices_offset,
             expanded_indices.data(),
             index_data_size
         );
 
-        vmaFlushAllocation( // flush отвечает именно за видимость записей в памяти, т.е. мы обеспечили видимость данных для GPU
+        // Обеспечиваем видимость записанных данных для GPU
+        vmaFlushAllocation(
             context.allocator,
-            vk_index_buffer_allocation,
+            geometry_staging_allocation,
             0,
-            VK_WHOLE_SIZE
+            geometry_staging_size
+        );
+
+        // Создаём пул команд для переноса геометрии
+        const VkCommandPoolCreateInfo geometry_pool_info{
+            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .queueFamilyIndex = context.graphics_queue_index,
+        };
+
+        VkCommandPool geometry_command_pool = VK_NULL_HANDLE;
+
+        if (vkCreateCommandPool(
+            context.device,
+            &geometry_pool_info,
+            nullptr,
+            &geometry_command_pool
+        ) != VK_SUCCESS) {
+            std::cerr << "Failed to create geometry command pool\n";
+            return false;
+        }
+
+        // Выделяем командный буфер
+        const VkCommandBufferAllocateInfo geometry_command_info{
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = geometry_command_pool,
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1,
+        };
+
+        VkCommandBuffer geometry_command_buffer = VK_NULL_HANDLE;
+
+        if (vkAllocateCommandBuffers(
+            context.device,
+            &geometry_command_info,
+            &geometry_command_buffer
+        ) != VK_SUCCESS) {
+            std::cerr << "Failed to allocate geometry command buffer\n";
+            return false;
+        }
+
+        // Начинаем запись однократных команд
+        const VkCommandBufferBeginInfo geometry_begin{
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        };
+
+        if (vkBeginCommandBuffer(
+            geometry_command_buffer,
+            &geometry_begin
+        ) != VK_SUCCESS) {
+            std::cerr << "Failed to begin geometry upload\n";
+            return false;
+        }
+
+        // Описываем копирование вершин
+        const VkBufferCopy vertex_copy{
+            .srcOffset = vertices_offset,
+            .dstOffset = 0,
+            .size = vertex_data_size,
+        };
+
+        vkCmdCopyBuffer(
+            geometry_command_buffer,
+            geometry_staging_buffer,
+            vk_vertex_buffer,
+            1,
+            &vertex_copy
+        );
+
+        // Описываем копирование индексов
+        const VkBufferCopy index_copy{
+            .srcOffset = indices_offset,
+            .dstOffset = 0,
+            .size = index_data_size,
+        };
+
+        vkCmdCopyBuffer(
+            geometry_command_buffer,
+            geometry_staging_buffer,
+            vk_index_buffer,
+            1,
+            &index_copy
+        );
+
+        // Делаем результаты копирования доступными для чтения вершин и индексов
+        const VkMemoryBarrier geometry_barrier{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                             VK_ACCESS_INDEX_READ_BIT,
+        };
+
+        vkCmdPipelineBarrier(
+            geometry_command_buffer,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+            0,
+            1, &geometry_barrier,
+            0, nullptr,
+            0, nullptr
+        );
+
+        // Завершаем запись команд
+        if (vkEndCommandBuffer(geometry_command_buffer) != VK_SUCCESS) {
+            std::cerr << "Failed to end geometry upload\n";
+            return false;
+        }
+
+        // Создаём fence для ожидания GPU
+        const VkFenceCreateInfo geometry_fence_info{
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        };
+
+        VkFence geometry_fence = VK_NULL_HANDLE;
+
+        if (vkCreateFence(
+            context.device,
+            &geometry_fence_info,
+            nullptr,
+            &geometry_fence
+        ) != VK_SUCCESS) {
+            return false;
+        }
+
+        // Отправляем команды в очередь GPU
+        const VkSubmitInfo geometry_submit{
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &geometry_command_buffer,
+        };
+
+        if (vkQueueSubmit(
+            context.graphics_queue,
+            1,
+            &geometry_submit,
+            geometry_fence
+        ) != VK_SUCCESS) {
+            std::cerr << "Failed to submit geometry upload\n";
+            return false;
+        }
+
+        // Ожидаем завершения копирования
+        if (vkWaitForFences(
+            context.device,
+            1,
+            &geometry_fence,
+            VK_TRUE,
+            UINT64_MAX
+        ) != VK_SUCCESS) {
+            return false;
+        }
+
+        // Уничтожаем временные ресурсы
+        vkDestroyFence(context.device, geometry_fence, nullptr);
+        vkDestroyCommandPool(context.device, geometry_command_pool, nullptr);
+
+        vmaUnmapMemory(
+            context.allocator,
+            geometry_staging_allocation
+        );
+
+        vmaDestroyBuffer(
+            context.allocator,
+            geometry_staging_buffer,
+            geometry_staging_allocation
         );
 
         // Общие параметры создания Uniform Buffer
@@ -868,19 +1559,36 @@ namespace application {
             return false;
         }
 
-        // Описываем Uniform Buffer для данных модели
+        // Получаем свойства физического устройства
+        VkPhysicalDeviceProperties physical_device_props{};
+
+        vkGetPhysicalDeviceProperties(
+            context.physical_device,
+            &physical_device_props
+        );
+
+        // Определяем требуемое выравнивание динамического UBO
+        const VkDeviceSize dynamic_buffer_alignment =
+            physical_device_props.limits.minUniformBufferOffsetAlignment;
+
+        // Вычисляем выровненный размер одной структуры
+        vk_buffer_model_uniforms_sizeof =
+            (sizeof(ModelUniform) + dynamic_buffer_alignment - 1) &
+            ~(dynamic_buffer_alignment - 1);
+
+        // Создаём один буфер для массива моделей
         VkBufferCreateInfo model_buffer_info = uniform_buffer_info;
 
-        // Размер буфера равен размеру структуры ModelUniform
-        model_buffer_info.size = sizeof(ModelUniform);
+        model_buffer_info.size =
+            vk_buffer_model_uniforms_sizeof * MAX_MODELS;
 
         // Создаём буфер и выделяем память через VMA
         if (vmaCreateBuffer(
             context.allocator,
             &model_buffer_info,
             &uniform_allocation_info,
-            &vk_model_uniform_buffer,
-            &vk_model_uniform_buffer_allocation,
+            &vk_buffer_model_uniforms,
+            &vk_buffer_model_uniforms_allocation,
             nullptr
         ) != VK_SUCCESS) {
             return false;
@@ -905,7 +1613,6 @@ namespace application {
         ) != VK_SUCCESS) {
             return false;
         }
-
 
         // Описываем Storage Buffer для массива прожекторов
         const VkBufferCreateInfo spot_buffer_info{
@@ -962,10 +1669,24 @@ namespace application {
         // Привязка Uniform Buffer с данными модели
         const VkDescriptorSetLayoutBinding model_ubo_binding{
             .binding = 0,
-            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
             .descriptorCount = 1,
             .stageFlags = VK_SHADER_STAGE_VERTEX_BIT |
                           VK_SHADER_STAGE_FRAGMENT_BIT,
+        };
+
+        // Привязка текстуры и сэмплера модели
+        const VkDescriptorSetLayoutBinding model_texture_binding{
+            .binding = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        };
+
+        // Ресурсы набора дескрипторов модели
+        const VkDescriptorSetLayoutBinding model_bindings[] = {
+            model_ubo_binding,
+            model_texture_binding,
         };
 
         // Описываем схему набора дескрипторов сцены
@@ -985,11 +1706,11 @@ namespace application {
             return false;
         }
 
-        // Описываем схему набора дескрипторов модели
+        // Схема набора дескрипторов модели
         const VkDescriptorSetLayoutCreateInfo model_layout_info{
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount = 1,
-            .pBindings = &model_ubo_binding,
+            .bindingCount = 2,
+            .pBindings = model_bindings,
         };
 
         // Создаём схему набора дескрипторов модели
@@ -1002,22 +1723,30 @@ namespace application {
             return false;
         }
 
-        // Пул содержит два дескриптора Uniform Buffer и два Storage Buffer
+        // Пул дескрипторов для сцены и трёх материалов
         const VkDescriptorPoolSize pool_sizes[] = {
             {
                 .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                .descriptorCount = 2,
+                .descriptorCount = 1,
+            },
+            {
+                .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+                .descriptorCount = TEXTURE_COUNT,
             },
             {
                 .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                 .descriptorCount = 2,
             },
+            {
+                .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .descriptorCount = TEXTURE_COUNT,
+            },
         };
 
         const VkDescriptorPoolCreateInfo pool_info{
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            .maxSets = 2,
-            .poolSizeCount = 2,
+            .maxSets = TEXTURE_COUNT + 1,
+            .poolSizeCount = 4,
             .pPoolSizes = pool_sizes,
         };
 
@@ -1059,6 +1788,30 @@ namespace application {
         vk_scene_descriptor_set = descriptor_sets[0];
         vk_model_descriptor_set = descriptor_sets[1];
 
+        // Первый материал использует уже выделенный набор
+        vk_model_texture_sets[0] = vk_model_descriptor_set;
+
+        // Схемы дополнительных наборов материалов
+        std::array<VkDescriptorSetLayout, TEXTURE_COUNT - 1> extra_layouts{};
+        extra_layouts.fill(vk_model_descriptor_set_layout);
+
+        // Выделяем ещё два набора дескрипторов
+        const VkDescriptorSetAllocateInfo extra_allocate_info{
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = vk_descriptor_pool,
+            .descriptorSetCount = TEXTURE_COUNT - 1,
+            .pSetLayouts = extra_layouts.data(),
+        };
+
+        if (vkAllocateDescriptorSets(
+            context.device,
+            &extra_allocate_info,
+            vk_model_texture_sets.data() + 1
+        ) != VK_SUCCESS) {
+            std::cerr << "Failed to allocate texture descriptor sets\n";
+            return false;
+        }
+
         // Дескриптор буфера общих данных сцены
         const VkDescriptorBufferInfo scene_buffer_descriptor{
             .buffer = vk_scene_uniform_buffer,
@@ -1068,7 +1821,7 @@ namespace application {
 
         // Новый Uniform Buffer модели
         const VkDescriptorBufferInfo model_buffer_descriptor{
-            .buffer = vk_model_uniform_buffer,
+            .buffer = vk_buffer_model_uniforms,
             .offset = 0,
             .range = sizeof(ModelUniform),
         };
@@ -1085,6 +1838,13 @@ namespace application {
             .buffer = vk_spot_lights_buffer,
             .offset = 0,
             .range = sizeof(SpotLightGpu) * MAX_SPOT_LIGHTS,
+        };
+
+        // Изображение и сэмплер первого материала
+        const VkDescriptorImageInfo image_descriptor{
+            .sampler = textures[0].sampler,
+            .imageView = textures[0].view,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         };
 
         vk_vertex_shader = loadShader("shaders/basic.vert.spv");
@@ -1111,7 +1871,7 @@ namespace application {
                 .dstSet = vk_model_descriptor_set,
                 .dstBinding = 0,
                 .descriptorCount = 1,
-                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
                 .pBufferInfo = &model_buffer_descriptor,
             },
             {
@@ -1130,16 +1890,62 @@ namespace application {
                 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                 .pBufferInfo = &spot_buffer_descriptor,
             },
+            {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = vk_model_descriptor_set, // В какой набор дескрипторов
+                .dstBinding = 1,
+                .dstArrayElement = 0,
+                .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .pImageInfo = &image_descriptor,
+            },
         };
 
         // Обновляем оба набора дескрипторов
         vkUpdateDescriptorSets(
             context.device,
-            4,
+            5,
             descriptor_writes,
             0,
             nullptr
         );
+
+        // Заполняем наборы дескрипторов остальных материалов
+        for (uint32_t i = 1; i < TEXTURE_COUNT; ++i) {
+
+            const VkDescriptorImageInfo extra_image_info{
+                .sampler = textures[i].sampler,
+                .imageView = textures[i].view,
+                .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            };
+
+            const VkWriteDescriptorSet extra_writes[] = {
+                {
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet = vk_model_texture_sets[i],
+                    .dstBinding = 0,
+                    .descriptorCount = 1,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+                    .pBufferInfo = &model_buffer_descriptor,
+                },
+                {
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet = vk_model_texture_sets[i],
+                    .dstBinding = 1,
+                    .descriptorCount = 1,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    .pImageInfo = &extra_image_info,
+                },
+            };
+
+            vkUpdateDescriptorSets(
+                context.device,
+                2,
+                extra_writes,
+                0,
+                nullptr
+            );
+        }
 
         if (!createGraphicsPipeline()) {
             std::cerr << "Failed to create graphics pipeline\n";
@@ -1152,6 +1958,34 @@ namespace application {
 	void shutdown() { // функция освобождает все ресурсы, которые были созданы в initialize
 		auto& context = graphics::internal::context;
 		vkQueueWaitIdle(context.graphics_queue);
+
+        // Уничтожаем ресурсы всех загруженных текстур
+        for (TextureGpu& texture : textures) {
+
+            if (texture.sampler != VK_NULL_HANDLE) {
+                vkDestroySampler(
+                    context.device,
+                    texture.sampler,
+                    nullptr
+                );
+            }
+
+            if (texture.view != VK_NULL_HANDLE) {
+                vkDestroyImageView(
+                    context.device,
+                    texture.view,
+                    nullptr
+                );
+            }
+
+            if (texture.image != VK_NULL_HANDLE) {
+                vmaDestroyImage(
+                    context.allocator,
+                    texture.image,
+                    texture.allocation
+                );
+            }
+        }
 
         vkDestroyPipeline(context.device, vk_pipeline, nullptr);
 
@@ -1186,8 +2020,8 @@ namespace application {
         // Освобождаем буфер данных модели
         vmaDestroyBuffer(
             context.allocator,
-            vk_model_uniform_buffer,
-            vk_model_uniform_buffer_allocation
+            vk_buffer_model_uniforms,
+            vk_buffer_model_uniforms_allocation
         );
 
         // Освобождаем Storage Buffer точечных источников
@@ -1301,6 +2135,45 @@ namespace application {
         // Параметры материала
         ImGui::Separator();
         ImGui::Text("Material");
+
+        // Названия доступных текстур
+        const char* texture_names[] = {
+            "Default",
+            "Mountain",
+            "Fire"
+        };
+
+        // Выбираем текстуру отдельно для каждой модели
+        for (uint32_t i = 0; i < MODEL_COUNT; ++i) {
+            ImGui::PushID(static_cast<int>(i));
+
+            ImGui::Text("Model %u", i + 1);
+
+            ImGui::Combo(
+                "Texture",
+                &selected_textures[i],
+                texture_names,
+                TEXTURE_COUNT
+            );
+
+            ImGui::PopID();
+        }
+
+        // Управление нетривиальным сэмплированием центральной модели
+        ImGui::Separator();
+        ImGui::Text("Animated Texture Sampling");
+
+        ImGui::Checkbox(
+            "Enable Sampling Effect",
+            &sampling_effect_enabled
+        );
+
+        ImGui::SliderFloat(
+            "Sampling Speed",
+            &sampling_effect_speed,
+            0.1f,
+            4.0f
+        );
 
         ImGui::ColorEdit3("Albedo", object_color);
         ImGui::ColorEdit3("Specular", material_specular);
@@ -1502,6 +2375,12 @@ namespace application {
             animation_time += ImGui::GetIO().DeltaTime * animation_speed;
         }
 
+        // Отдельно обновляем время текстурного эффекта
+        if (sampling_effect_enabled) {
+            sampling_effect_time +=
+                ImGui::GetIO().DeltaTime * sampling_effect_speed;
+        }
+
         ImGui::End();
     }
 
@@ -1621,21 +2500,14 @@ namespace application {
         }
 
 
-        // Матрица модели: перенос, вращения, масштаб
-        Mat4 model = multiply(
-            translation(
-                object_position[0] + path_x,
-                object_position[1] + path_y,
-                object_position[2] + path_z
-            ),
+        // Общие вращения и масштаб для трёх моделей
+        const Mat4 model_rotation_scale = multiply(
+            rotationZ(angleZ + sway_z),
             multiply(
-                rotationZ(angleZ + sway_z),
+                rotationY(angleY + spin_y),
                 multiply(
-                    rotationY(angleY + spin_y),
-                    multiply(
-                        rotationX(angleX),
-                        scaling(object_scale)
-                    )
+                    rotationX(angleX),
+                    scaling(object_scale * 0.65f)
                 )
             )
         );
@@ -1719,32 +2591,6 @@ namespace application {
         scene_ubo.spot_light_count =
             static_cast<uint32_t>(spot_lights.size());
 
-        // Заполняем данные конкретной модели
-        ModelUniform model_ubo{};
-
-        std::memcpy(
-            model_ubo.model,
-            model.data,
-            sizeof(model.data)
-        );
-
-        // Основной цвет материала
-        std::memcpy(
-            model_ubo.albedo,
-            object_color,
-            sizeof(object_color)
-        );
-
-        // Цвет зеркального отражения
-        std::memcpy(
-            model_ubo.specular,
-            material_specular,
-            sizeof(material_specular)
-        );
-
-        // Коэффициент блеска
-        model_ubo.alpha = material_alpha;
-
         // Получаем доступ к памяти буфера сцены
         VmaAllocationInfo scene_allocation{};
 
@@ -1774,30 +2620,78 @@ namespace application {
 
         vmaGetAllocationInfo(
             context.allocator,
-            vk_model_uniform_buffer_allocation,
+            vk_buffer_model_uniforms_allocation,
             &model_allocation
         );
 
-        // Копируем параметры модели в Uniform Buffer
-        std::memcpy(
-            model_allocation.pMappedData,
-            &model_ubo,
-            sizeof(model_ubo)
-        );
+        // Получаем адрес памяти динамического UBO
+        vk_buffer_model_uniforms_memory =
+            static_cast<uint8_t*>(model_allocation.pMappedData);
 
-        // Делаем изменения видимыми для GPU
+        // Заполняем массив структур свойств моделей
+        for (uint32_t model_index = 0;
+            model_index < MODEL_COUNT;
+            ++model_index) {
+
+            // Располагаем три модели слева, по центру и справа
+            const float model_shift_x =
+                (static_cast<float>(model_index) - 1.0f) * 1.9f;
+
+            // Строим собственную матрицу преобразования модели
+            const Mat4 model = multiply(
+                translation(
+                    object_position[0] + path_x + model_shift_x,
+                    object_position[1] + path_y,
+                    object_position[2] + path_z
+                ),
+                model_rotation_scale
+            );
+
+            ModelUniform model_ubo{};
+
+            // Передаём матрицу модели
+            std::memcpy(
+                model_ubo.model,
+                model.data,
+                sizeof(model.data)
+            );
+
+            // Передаём основной цвет материала
+            std::memcpy(
+                model_ubo.albedo,
+                object_color,
+                sizeof(object_color)
+            );
+
+            // Передаём цвет зеркального отражения
+            std::memcpy(
+                model_ubo.specular,
+                material_specular,
+                sizeof(material_specular)
+            );
+
+            // Передаём коэффициент блеска
+            model_ubo.alpha = material_alpha;
+
+            // Вычисляем байтовое смещение текущей модели
+            const VkDeviceSize model_offset =
+                model_index * vk_buffer_model_uniforms_sizeof;
+
+            // Записываем структуру модели в общий динамический UBO
+            std::memcpy(
+                vk_buffer_model_uniforms_memory + model_offset,
+                &model_ubo,
+                sizeof(ModelUniform)
+            );
+        }
+
+        // Делаем данные всех моделей доступными GPU
         vmaFlushAllocation(
             context.allocator,
-            vk_model_uniform_buffer_allocation,
+            vk_buffer_model_uniforms_allocation,
             0,
-            sizeof(model_ubo)
+            vk_buffer_model_uniforms_sizeof * MODEL_COUNT
         );
-
-        // Собираем два набора дескрипторов в массив
-        const VkDescriptorSet descriptor_sets[] = {
-            vk_scene_descriptor_set,
-            vk_model_descriptor_set,
-        };
 
         // Подготавливаем массив точечных источников для GPU
         std::array<PointLightGpu, MAX_POINT_LIGHTS> gpu_point_lights{};
@@ -1891,27 +2785,61 @@ namespace application {
             VK_WHOLE_SIZE
         );
 
-        // Подключаем наборы сцены и модели к графическому конвейеру
-        vkCmdBindDescriptorSets(
-            fd.command_buffer,
-            VK_PIPELINE_BIND_POINT_GRAPHICS,
-            vk_pipeline_layout,
-            0,
-            2,
-            descriptor_sets,
-            0,
-            nullptr
-        );
+        // Рисуем все модели, используя один динамический UBO
+        for (uint32_t model_index = 0;
+            model_index < MODEL_COUNT;
+            ++model_index) {
 
-        // Рисуем наши 60 индексов
-        vkCmdDrawIndexed(
-            fd.command_buffer,
-            static_cast<uint32_t>(expanded_indices.size()),
-            1,
-            0,
-            0,
-            0
-        );
+            // Выбираем набор дескрипторов материала текущей модели
+            const VkDescriptorSet descriptor_sets[] = {
+                vk_scene_descriptor_set,
+                vk_model_texture_sets[selected_textures[model_index]],
+            };
+
+            // Вычисляем динамическое смещение в байтах
+            const uint32_t dynamic_offset =
+                static_cast<uint32_t>(
+                    model_index * vk_buffer_model_uniforms_sizeof
+                    );
+
+            // Привязываем дескрипторы с собственным смещением модели
+            vkCmdBindDescriptorSets(
+                fd.command_buffer,
+                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                vk_pipeline_layout,
+                0,
+                2,
+                descriptor_sets,
+                1,
+                &dynamic_offset
+            );
+
+            // Включаем эффект только для центральной модели
+            const PushConstants sampling_constants{
+                .shader_flag = sampling_effect_enabled && model_index == 1,
+                .time = sampling_effect_time,
+            };
+
+            // Передаём параметры текстурного эффекта в шейдер
+            vkCmdPushConstants(
+                fd.command_buffer,
+                vk_pipeline_layout,
+                VK_SHADER_STAGE_FRAGMENT_BIT,
+                0,
+                sizeof(PushConstants),
+                &sampling_constants
+            );
+
+            // Рисуем текущий усечённый тетраэдр
+            vkCmdDrawIndexed(
+                fd.command_buffer,
+                static_cast<uint32_t>(expanded_indices.size()),
+                1,
+                0,
+                0,
+                0
+            );
+        }
 
         // Завершаем проход отрисовки
         vkCmdEndRenderPass(fd.command_buffer);

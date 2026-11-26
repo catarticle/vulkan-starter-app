@@ -4,11 +4,17 @@
 layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec3 inNormal;
 
+// Входные текстурные координаты вершины
+layout(location = 2) in vec2 inUV;
+
 // Мировая позиция вершины для фрагментного шейдера
 layout(location = 0) out vec3 fragWorldPosition;
 
 // Нормаль в мировых координатах
 layout(location = 1) out vec3 fragWorldNormal;
+
+// Текстурные координаты для фрагментного шейдера
+layout(location = 2) out vec2 fragUV;
 
 // Общие данные сцены (набор 0)
 layout(std140, set = 0, binding = 0) uniform SceneUniforms {
@@ -44,4 +50,7 @@ void main() {
     // Преобразуем нормаль в мировые координаты
     fragWorldNormal =
         mat3(model_uniforms.model) * inNormal;
+
+    // Передаём UV во фрагментный шейдер
+    fragUV = inUV;
 }

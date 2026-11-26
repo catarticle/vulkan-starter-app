@@ -5,6 +5,14 @@ project(vulkan-starter-app LANGUAGES C CXX)
 
 add_executable(${PROJECT_NAME} source/main.cpp source/graphics_internal.cpp source/application.cpp)
 
+target_sources(${PROJECT_NAME} PRIVATE
+    third_party/lodepng/lodepng.cpp
+)
+
+target_include_directories(${PROJECT_NAME} PRIVATE
+    third_party/lodepng
+)
+
 if(LINUX)
 	target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 elseif(APPLE)

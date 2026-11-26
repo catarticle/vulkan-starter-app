@@ -4,6 +4,9 @@
 layout(location = 0) in vec3 fragWorldPosition;
 layout(location = 1) in vec3 fragWorldNormal;
 
+// Интерполированные текстурные координаты
+layout(location = 2) in vec2 fragUV;
+
 // Итоговый цвет фрагмента
 layout(location = 0) out vec4 outColor;
 
@@ -25,6 +28,15 @@ layout(std140, set = 1, binding = 0) uniform ModelUniform {
     vec3 specular;
     float alpha;
 } model_uniforms;
+
+// Текстура альбедо модели
+layout(set = 1, binding = 1) uniform sampler2D albedo_texture;
+
+// Push-константы для управления текстурным эффектом
+layout(push_constant) uniform SamplingPushConstants {
+    bool shader_flag;
+    float time;
+} sampling_constants;
 
 // Структура точечного источника света
 struct PointLight {
@@ -52,6 +64,61 @@ layout(std430, set = 0, binding = 2) readonly buffer SpotLights {
 };
 
 void main() {
+
+// Получаем исходный цвет текстуры
+vec3 texel_color = texture(albedo_texture, fragUV).rgb;
+
+// Выполняем нетривиальное сэмплирование, если эффект включён
+if (sampling_constants.shader_flag) {
+
+    // Текущее время анимации
+    float t = sampling_constants.time;
+
+    // Первые текстурные координаты с волнообразным искажением
+    vec2 uv_first = fragUV + 0.08 * vec2(
+        sin(fragUV.y * 8.0 + t),
+        cos(fragUV.x * 8.0 + t)
+    );
+
+    // Вторые координаты с масштабированием и движением
+    vec2 uv_second = fragUV * 2.0 + vec2(
+        0.15 * sin(t * 0.7),
+        0.15 * cos(t * 0.9)
+    );
+
+    // Возвращаем координаты в диапазон от 0 до 1
+    uv_first = fract(uv_first);
+    uv_second = fract(uv_second);
+
+    // Дважды сэмплируем одно изображение
+    vec3 color_first =
+        texture(albedo_texture, uv_first).rgb;
+
+    vec3 color_second =
+        texture(albedo_texture, uv_second).rgb;
+
+    // Вычисляем меняющийся во времени коэффициент смешивания
+    float blend_factor = 0.5 + 0.5 * sin(t);
+
+    // Смешиваем две выборки одной текстуры
+    texel_color = mix(
+        color_first,
+        color_second,
+        blend_factor
+    );
+
+    // Модулируем RGB-компоненты цвета во времени
+    vec3 color_modulation = 0.7 + 0.3 * cos(
+        t + vec3(0.0, 2.094, 4.188)
+    );
+
+    texel_color *= color_modulation;
+}
+
+// Учитываем цвет материала при вычислении освещения
+vec3 sampled_albedo =
+    texel_color * model_uniforms.albedo;
+
     // Нормализуем нормаль поверхности
     vec3 n = normalize(fragWorldNormal);
 
@@ -74,7 +141,7 @@ void main() {
     float diffuseFactor = max(dot(n, l), 0.0);
 
     vec3 diffuse =
-        model_uniforms.albedo * diffuseFactor;
+        sampled_albedo * diffuseFactor;
 
     // Зеркальная составляющая по Блинну — Фонгу
     float specularFactor = 0.0;
@@ -104,7 +171,7 @@ void main() {
     // Фоновое освещение
     vec3 ambient =
         scene_uniforms.ambient_light *
-        model_uniforms.albedo;
+        sampled_albedo;
 
     // Итоговый цвет по модели Блинна — Фонга
     vec3 result = ambient + directionalLight;
@@ -153,7 +220,7 @@ void main() {
         vec3 pointColor =
             point_lights[i].color * attenuation *
             (
-                model_uniforms.albedo * diffusePoint +
+                sampled_albedo * diffusePoint +
                 model_uniforms.specular * specularPoint
             );
 
@@ -250,7 +317,7 @@ void main() {
             attenuation *
             coneFactor *
             (
-                model_uniforms.albedo * diffuseSpot +
+                sampled_albedo * diffuseSpot +
                 model_uniforms.specular * specularSpot
             );
 
