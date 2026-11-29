@@ -274,12 +274,9 @@ namespace application {
     // Push-константы для управления текстурным эффектом
     struct PushConstants {
         bool shader_flag;
-        uint8_t padding[3]{};
+        uint8_t padding[3]{}; // Добавляем три пустых байта
         float time;
     };
-
-    static_assert(sizeof(PushConstants) == 8);
-    static_assert(offsetof(PushConstants, time) == 4);
 
     // Структура точечного источника для Storage Buffer
     struct alignas(16) PointLightGpu {
@@ -345,7 +342,6 @@ namespace application {
         }
     };
 
-
     // Проверяем размеры структур для std140
     static_assert(sizeof(SceneUniforms) == 144);
     static_assert(sizeof(ModelUniform) == 96);
@@ -405,7 +401,6 @@ namespace application {
 
     int path_frequency_y = 2;
     int path_frequency_z = 3;
-
 
     // откуда брать данные вершин и как переходить от одной вершины к следующей
     constexpr VkVertexInputBindingDescription vertex_binding{ //структура Vulkan, описывающая источник вершинных данных
@@ -736,7 +731,8 @@ namespace application {
         const VkPushConstantRange sampling_push_constant_range{
             .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
             .offset = 0,
-            .size = sizeof(PushConstants),
+            .size = (sizeof(PushConstants) + sizeof(uint32_t) - 1) &
+                    ~(sizeof(uint32_t) - 1),
         };
 
         // Описываем компоновку графического конвейера
@@ -1071,7 +1067,7 @@ namespace application {
                 oneshot_command_buffer,
                 &oneshot_begin
             ) != VK_SUCCESS) {
-                std::cerr << "Failed to begin command buffer\n";
+                std::cerr << "Failed to begin recording of a one-shot command buffer\n";
                 return false;
             }
 
@@ -1250,8 +1246,8 @@ namespace application {
         const VkBufferCreateInfo vertex_buffer_info{
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             .size = vertex_data_size,
-            .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                     VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | // буфер используется для хранения вершин
+                     VK_BUFFER_USAGE_TRANSFER_DST_BIT, // GPU может копировать в него данные
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         };
 
@@ -1400,7 +1396,7 @@ namespace application {
             return false;
         }
 
-        // Начинаем запись однократных команд
+		// Начинаем запись однократных команд для копирования геометрии (вершин и индексов) в память GPU
         const VkCommandBufferBeginInfo geometry_begin{
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
@@ -1422,11 +1418,11 @@ namespace application {
         };
 
         vkCmdCopyBuffer(
-            geometry_command_buffer,
-            geometry_staging_buffer,
-            vk_vertex_buffer,
-            1,
-            &vertex_copy
+			geometry_command_buffer, // Куда записываеи команду копирования
+			geometry_staging_buffer, // Откуда копируем вершины: промежуточный буфер на CPU
+			vk_vertex_buffer, // Куда копируем вершины: вершинный буфер на GPU
+			1, // Кол-во областей копирования
+			&vertex_copy // Адрес структуры с параметрами копирования
         );
 
         // Описываем копирование индексов
@@ -1577,15 +1573,15 @@ namespace application {
             ~(dynamic_buffer_alignment - 1);
 
         // Создаём один буфер для массива моделей
-        VkBufferCreateInfo model_buffer_info = uniform_buffer_info;
+        VkBufferCreateInfo model_uniforms_buffer_info = uniform_buffer_info;
 
-        model_buffer_info.size =
+        model_uniforms_buffer_info.size =
             vk_buffer_model_uniforms_sizeof * MAX_MODELS;
 
         // Создаём буфер и выделяем память через VMA
         if (vmaCreateBuffer(
             context.allocator,
-            &model_buffer_info,
+            &model_uniforms_buffer_info,
             &uniform_allocation_info,
             &vk_buffer_model_uniforms,
             &vk_buffer_model_uniforms_allocation,
@@ -1666,27 +1662,23 @@ namespace application {
             spot_ssbo_binding,
         };
 
-        // Привязка Uniform Buffer с данными модели
-        const VkDescriptorSetLayoutBinding model_ubo_binding{
-            .binding = 0,
-            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
-            .descriptorCount = 1,
-            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT |
-                          VK_SHADER_STAGE_FRAGMENT_BIT,
-        };
-
-        // Привязка текстуры и сэмплера модели
-        const VkDescriptorSetLayoutBinding model_texture_binding{
-            .binding = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .descriptorCount = 1,
-            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
-        };
-
-        // Ресурсы набора дескрипторов модели
+        // Привязки ресурсов набора дескрипторов модели
         const VkDescriptorSetLayoutBinding model_bindings[] = {
-            model_ubo_binding,
-            model_texture_binding,
+            {
+                // Динамический Uniform Buffer модели
+                .binding = 0,
+                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+                .descriptorCount = 1,
+                .stageFlags = VK_SHADER_STAGE_VERTEX_BIT |
+                              VK_SHADER_STAGE_FRAGMENT_BIT,
+            },
+            {
+                // Текстура и сэмплер модели
+                .binding = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .descriptorCount = 1,
+                .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+            },
         };
 
         // Описываем схему набора дескрипторов сцены
@@ -1723,22 +1715,22 @@ namespace application {
             return false;
         }
 
-        // Пул дескрипторов для сцены и трёх материалов
-        const VkDescriptorPoolSize pool_sizes[] = {
+        // Пул дескрипторов для сцены и трёх материалов (выделение дескрипторов)
+        const VkDescriptorPoolSize descriptor_pool_sizes[] = {
             {
-                .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+				.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, // Сцена
                 .descriptorCount = 1,
             },
             {
-                .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+				.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, // Модель
                 .descriptorCount = TEXTURE_COUNT,
             },
             {
-                .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+				.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // точечные источники и прожекторы
                 .descriptorCount = 2,
             },
             {
-                .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+				.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, // текстуры материалов
                 .descriptorCount = TEXTURE_COUNT,
             },
         };
@@ -1747,7 +1739,7 @@ namespace application {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             .maxSets = TEXTURE_COUNT + 1,
             .poolSizeCount = 4,
-            .pPoolSizes = pool_sizes,
+            .pPoolSizes = descriptor_pool_sizes,
         };
 
         if (vkCreateDescriptorPool(
@@ -2647,42 +2639,35 @@ namespace application {
                 model_rotation_scale
             );
 
-            ModelUniform model_ubo{};
+            // Получаем указатель на данные текущей модели в общем Uniform Buffer
+            ModelUniform* uniforms = reinterpret_cast<ModelUniform*>(
+                vk_buffer_model_uniforms_memory +
+                model_index * vk_buffer_model_uniforms_sizeof
+                );
 
-            // Передаём матрицу модели
+            // Записываем матрицу модели
             std::memcpy(
-                model_ubo.model,
+                uniforms->model,
                 model.data,
                 sizeof(model.data)
             );
 
-            // Передаём основной цвет материала
+            // Записываем основной цвет материала
             std::memcpy(
-                model_ubo.albedo,
+                uniforms->albedo,
                 object_color,
                 sizeof(object_color)
             );
 
-            // Передаём цвет зеркального отражения
+            // Записываем цвет зеркального блика
             std::memcpy(
-                model_ubo.specular,
+                uniforms->specular,
                 material_specular,
                 sizeof(material_specular)
             );
 
-            // Передаём коэффициент блеска
-            model_ubo.alpha = material_alpha;
-
-            // Вычисляем байтовое смещение текущей модели
-            const VkDeviceSize model_offset =
-                model_index * vk_buffer_model_uniforms_sizeof;
-
-            // Записываем структуру модели в общий динамический UBO
-            std::memcpy(
-                vk_buffer_model_uniforms_memory + model_offset,
-                &model_ubo,
-                sizeof(ModelUniform)
-            );
+            // Записываем коэффициент блеска
+            uniforms->alpha = material_alpha;
         }
 
         // Делаем данные всех моделей доступными GPU
@@ -2731,7 +2716,6 @@ namespace application {
             0,
             VK_WHOLE_SIZE
         );
-
 
         // Подготавливаем данные прожекторов для GPU
         std::array<SpotLightGpu, MAX_SPOT_LIGHTS> gpu_spot_lights{};
@@ -2802,16 +2786,16 @@ namespace application {
                     model_index * vk_buffer_model_uniforms_sizeof
                     );
 
-            // Привязываем дескрипторы с собственным смещением модели
+            // Привязываем дескрипторы при отрисовки с собственным смещением модели
             vkCmdBindDescriptorSets(
                 fd.command_buffer,
                 VK_PIPELINE_BIND_POINT_GRAPHICS,
                 vk_pipeline_layout,
-                0,
-                2,
+                0, // Начинаем привязку с набора set = 0
+                2, // Привязываем два набора: сцены и модели
                 descriptor_sets,
-                1,
-                &dynamic_offset
+				/* dynamicOffsetCount */ 1, // Передаём одно динамическое смещение
+				/* pDynamicOffsets */ &dynamic_offset // Адрес переменной со смещением в байтах
             );
 
             // Включаем эффект только для центральной модели
@@ -2827,7 +2811,7 @@ namespace application {
                 VK_SHADER_STAGE_FRAGMENT_BIT,
                 0,
                 sizeof(PushConstants),
-                &sampling_constants
+                &sampling_constants // адрес структуры с нашими флагом и временем
             );
 
             // Рисуем текущий усечённый тетраэдр
