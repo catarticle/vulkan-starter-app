@@ -1,0 +1,24 @@
+#version 450
+
+// Координаты вершины в локальном пространстве
+layout(location = 0) in vec3 in_position;
+
+// Матрица проекции относительно источника света
+layout(std140, set = 0, binding = 0)
+uniform ShadowUniforms {
+    mat4 shadow_projection;
+};
+
+// Матрица преобразования модели
+layout(std140, set = 1, binding = 0)
+uniform ModelUniforms {
+    mat4 model;
+};
+
+void main() {
+
+    // Проецируем вершину с точки зрения источника света
+    gl_Position = shadow_projection
+                * model
+                * vec4(in_position, 1.0f);
+}

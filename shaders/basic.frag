@@ -7,12 +7,20 @@ layout(location = 1) in vec3 fragWorldNormal;
 // Интерполированные текстурные координаты
 layout(location = 2) in vec2 fragUV;
 
+// Положение фрагмента относительно источника света
+layout(location = 3) in vec4 in_shadow_position;
+
+// Положение фрагмента относительно прожектора
+layout(location = 4) in vec4 in_spot_shadow_position;
+
 // Итоговый цвет фрагмента
 layout(location = 0) out vec4 outColor;
 
 // Общие данные сцены
 layout(std140, set = 0, binding = 0) uniform SceneUniforms {
     mat4 view_projection;
+    mat4 shadow_projection;
+    mat4 spot_shadow_projection;
     vec3 camera_position;
     vec3 directional_light_direction;
     vec3 directional_light_color;
@@ -25,18 +33,22 @@ layout(std140, set = 0, binding = 0) uniform SceneUniforms {
 layout(std140, set = 1, binding = 0) uniform ModelUniform {
     mat4 model;
     vec3 albedo;
+    uint use_texture;
     vec3 specular;
     float alpha;
 } model_uniforms;
 
 // Текстура альбедо модели
-layout(set = 1, binding = 1) uniform sampler2D albedo_texture;
+layout(set = 1, binding = 1)
+uniform sampler2D albedo_texture;
 
-// Push-константы для управления текстурным эффектом
-layout(push_constant) uniform SamplingPushConstants {
-    bool shader_flag;
-    float time;
-} sampling_constants;
+// Карта теней со сравнением глубины
+layout(set = 0, binding = 3)
+uniform sampler2DShadow shadow_texture;
+
+// Карта теней прожекторного источника
+layout(set = 0, binding = 4)
+uniform sampler2DShadow spot_shadow_texture;
 
 // Структура точечного источника света
 struct PointLight {
@@ -63,61 +75,63 @@ layout(std430, set = 0, binding = 2) readonly buffer SpotLights {
     SpotLight spot_lights[];
 };
 
-void main() {
+// Вычисляем видимость источника света по карте теней
+float calculateShadow(
+    sampler2DShadow depth_texture,
+    vec4 shadow_clip_position
+) {
 
-// Получаем исходный цвет текстуры
-vec3 texel_color = texture(albedo_texture, fragUV).rgb;
+    // Исключаем точки позади источника света
+    if (shadow_clip_position.w <= 0.0) {
+        return 1.0;
+    }
 
-// Выполняем нетривиальное сэмплирование, если эффект включён
-if (sampling_constants.shader_flag) {
+    // Выполняем перспективное деление
+    vec3 shadow_position =
+        shadow_clip_position.xyz /
+        shadow_clip_position.w;
 
-    // Текущее время анимации
-    float t = sampling_constants.time;
+    // Переводим координаты X и Y
+    // в диапазон текстурных координат
+    shadow_position.xy =
+        shadow_position.xy * 0.5 + 0.5;
 
-    // Первые текстурные координаты с волнообразным искажением
-    vec2 uv_first = fragUV + 0.08 * vec2(
-        sin(fragUV.y * 8.0 + t),
-        cos(fragUV.x * 8.0 + t)
+    // Проверяем попадание в область карты теней
+    if (
+        shadow_position.x < 0.0 ||
+        shadow_position.x > 1.0 ||
+
+        shadow_position.y < 0.0 ||
+        shadow_position.y > 1.0 ||
+
+        shadow_position.z < 0.0 ||
+        shadow_position.z > 1.0
+    ) {
+        return 1.0;
+    }
+
+    // Сравниваем глубину фрагмента
+    // с глубиной в переданной карте теней
+    return texture(
+        depth_texture,
+        shadow_position
     );
-
-    // Вторые координаты с масштабированием и движением
-    vec2 uv_second = fragUV * 2.0 + vec2(
-        0.15 * sin(t * 0.7),
-        0.15 * cos(t * 0.9)
-    );
-
-    // Возвращаем координаты в диапазон от 0 до 1
-    uv_first = fract(uv_first);
-    uv_second = fract(uv_second);
-
-    // Дважды сэмплируем одно изображение
-    vec3 color_first =
-        texture(albedo_texture, uv_first).rgb;
-
-    vec3 color_second =
-        texture(albedo_texture, uv_second).rgb;
-
-    // Вычисляем меняющийся во времени коэффициент смешивания
-    float blend_factor = 0.5 + 0.5 * sin(t);
-
-    // Смешиваем две выборки одной текстуры
-    texel_color = mix(
-        color_first,
-        color_second,
-        blend_factor
-    );
-
-    // Модулируем RGB-компоненты цвета во времени
-    vec3 color_modulation = 0.7 + 0.3 * cos(
-        t + vec3(0.0, 2.094, 4.188)
-    );
-
-    texel_color *= color_modulation;
 }
 
-// Учитываем цвет материала при вычислении освещения
-vec3 sampled_albedo =
-    texel_color * model_uniforms.albedo;
+void main() {
+
+    // Получаем основной цвет материала
+    vec3 sampled_albedo =
+        model_uniforms.albedo;
+
+    // Применяем текстуру только к тем объектам,
+    // для которых включено текстурирование
+    if (model_uniforms.use_texture != 0u) {
+        sampled_albedo *= texture(
+            albedo_texture,
+            fragUV
+        ).rgb;
+    }
 
     // Нормализуем нормаль поверхности
     vec3 n = normalize(fragWorldNormal);
@@ -163,10 +177,17 @@ vec3 sampled_albedo =
     vec3 specular =
         model_uniforms.specular * specularFactor;
 
-    // Суммируем диффузное и зеркальное отражения
+    // Определяем видимость направленного света
+    float shadow = calculateShadow(
+        shadow_texture,
+        in_shadow_position
+    );
+
+    // Учитываем затенение при вычислении направленного света
     vec3 directionalLight =
         scene_uniforms.directional_light_color *
-        (diffuse + specular);
+        (diffuse + specular) *
+        shadow;
 
     // Фоновое освещение
     vec3 ambient =
@@ -311,11 +332,25 @@ vec3 sampled_albedo =
         // Затухание по закону обратных квадратов
         float attenuation = 1.0 / max(distanceSquared, 0.01);
 
+        // По умолчанию прожектор не затенён
+        float spotShadow = 1.0;
+
+        // Первый прожектор поддерживает генерацию карты теней
+        if (i == 0u) {
+
+            spotShadow = calculateShadow(
+                spot_shadow_texture,
+                in_spot_shadow_position
+            );
+        }
+
         // Вычисляем вклад прожекторного источника
+        // с учётом коэффициента затенения
         vec3 spotColor =
             spot_lights[i].color *
             attenuation *
             coneFactor *
+            spotShadow *
             (
                 sampled_albedo * diffuseSpot +
                 model_uniforms.specular * specularSpot

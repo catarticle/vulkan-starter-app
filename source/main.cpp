@@ -8,6 +8,7 @@
 
 #include <imgui.h>
 #include <backends/imgui_impl_glfw.h>
+#include <backends/imgui_impl_vulkan.h>
 
 #include "graphics_internal.hpp"
 #include "application.hpp"
@@ -73,17 +74,46 @@ int main() {
 	}
 
 	while (!glfwWindowShouldClose(glfw_window)) {
+
 		const double time = glfwGetTime();
 
+		// Обрабатываем события окна
 		glfwPollEvents();
+
+		// Не рисуем кадры при свёрнутом окне
+		if (glfwGetWindowAttrib(
+			glfw_window, GLFW_ICONIFIED
+		)) {
+			glfwWaitEvents();
+			continue;
+		}
+
+		// Ожидаем предыдущий кадр и получаем изображение
+		graphics::internal::FrameData fd =
+			graphics::internal::prepare();
+
+		// Проверяем успешность подготовки кадра
+		if (fd.command_buffer == VK_NULL_HANDLE) {
+			break;
+		}
+
+		// Подготавливаем бэкенды ImGui
+		ImGui_ImplVulkan_NewFrame();
 		ImGui_ImplGlfw_NewFrame();
 
+		// Начинаем новый кадр интерфейса
 		ImGui::NewFrame();
+
+		// Обновляем параметры приложения
 		application::update(time);
+
+		// Формируем данные для отрисовки интерфейса
 		ImGui::Render();
 
-		graphics::internal::FrameData fd = graphics::internal::prepare();
+		// Рисуем трёхмерную сцену
 		application::render(fd);
+
+		// Рисуем интерфейс и выводим изображение
 		graphics::internal::submitAndPresent();
 	}
 

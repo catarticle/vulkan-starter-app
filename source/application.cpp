@@ -1,6 +1,7 @@
 #include "application.hpp"
 
 #include <imgui.h>
+#include <backends/imgui_impl_vulkan.h>
 #include <cstring>
 
 #include <fstream>
@@ -163,6 +164,231 @@ namespace application {
         }
     }
 
+    // Диапазон индексов отдельной геометрической фигуры
+    struct MeshRange {
+        uint32_t first_index;
+        uint32_t index_count;
+    };
+
+    // Общие массивы вершин и индексов всех фигур
+    std::vector<Vertex> scene_vertices;
+    std::vector<uint32_t> scene_indices;
+
+    // Геометрия объектов сцены
+    MeshRange tetrahedron_mesh{};
+    MeshRange box_mesh{};
+    MeshRange nose_mesh{};
+    MeshRange wheel_mesh{};
+
+    // Добавляем треугольник в общие массивы геометрии
+    void addTriangle(
+        const std::array<float, 3>& a,
+        const std::array<float, 3>& b,
+        const std::array<float, 3>& c
+    ) {
+        // Первый вектор вдоль стороны треугольника
+        float ux = b[0] - a[0];
+        float uy = b[1] - a[1];
+        float uz = b[2] - a[2];
+
+        // Второй вектор вдоль стороны треугольника
+        float vx = c[0] - a[0];
+        float vy = c[1] - a[1];
+        float vz = c[2] - a[2];
+
+        // Вычисляем нормаль векторным произведением
+        float nx = uy * vz - uz * vy;
+        float ny = uz * vx - ux * vz;
+        float nz = ux * vy - uy * vx;
+
+        // Вычисляем длину нормали
+        float length = std::sqrt(
+            nx * nx + ny * ny + nz * nz
+        );
+
+        // Пропускаем вырожденные треугольники
+        if (length < 0.000001f) {
+            return;
+        }
+
+        // Нормализуем вектор нормали
+        nx /= length;
+        ny /= length;
+        nz /= length;
+
+        // Добавляем каждую вершину треугольника
+        for (const auto& p : { a, b, c }) {
+
+            // Индекс новой вершины
+            scene_indices.push_back(
+                static_cast<uint32_t>(scene_vertices.size())
+            );
+
+            // Координаты, нормаль и UV
+            scene_vertices.push_back({
+                {p[0], p[1], p[2]},
+                {nx, ny, nz},
+                {0.0f, 0.0f}
+                });
+        }
+    }
+
+    // Создаём параллелепипед или сужающуюся призму
+    MeshRange createBox(float front_half_width) {
+
+        // Запоминаем начало индексов фигуры
+        const uint32_t first_index =
+            static_cast<uint32_t>(scene_indices.size());
+
+        // Восемь вершин фигуры
+        const std::array<float, 3> p[] = {
+            {-0.5f, -0.5f, -0.5f},
+            { 0.5f, -0.5f, -0.5f},
+            { 0.5f,  0.5f, -0.5f},
+            {-0.5f,  0.5f, -0.5f},
+
+            {-front_half_width, -0.5f, 0.5f},
+            { front_half_width, -0.5f, 0.5f},
+            { front_half_width,  0.5f, 0.5f},
+            {-front_half_width,  0.5f, 0.5f}
+        };
+
+        // Шесть четырёхугольных граней
+        const uint32_t faces[][4] = {
+            {0, 3, 2, 1},
+            {4, 5, 6, 7},
+            {0, 4, 7, 3},
+            {1, 2, 6, 5},
+            {0, 1, 5, 4},
+            {3, 7, 6, 2}
+        };
+
+        // Разбиваем каждую грань на два треугольника
+        for (const auto& f : faces) {
+
+            addTriangle(
+                p[f[0]],
+                p[f[1]],
+                p[f[2]]
+            );
+
+            addTriangle(
+                p[f[0]],
+                p[f[2]],
+                p[f[3]]
+            );
+        }
+
+        // Возвращаем диапазон индексов фигуры
+        return {
+            first_index,
+            static_cast<uint32_t>(scene_indices.size())
+                - first_index
+        };
+    }
+
+    // Создаём цилиндр с осью вдоль X
+    MeshRange createWheel() {
+
+        const uint32_t first_index =
+            static_cast<uint32_t>(scene_indices.size());
+
+        // Количество сегментов окружности
+        constexpr int segments = 32;
+
+        // Радиус цилиндра
+        constexpr float radius = 0.5f;
+
+        for (int i = 0; i < segments; ++i) {
+
+            // Углы двух соседних точек окружности
+            float a = 2.0f * 3.14159265f * i
+                / segments;
+
+            float b = 2.0f * 3.14159265f * (i + 1)
+                / segments;
+
+            // Координаты точек окружности
+            float ya = radius * std::cos(a);
+            float za = radius * std::sin(a);
+
+            float yb = radius * std::cos(b);
+            float zb = radius * std::sin(b);
+
+            // Вершины левой стороны цилиндра
+            const std::array<float, 3> l0{
+                -0.5f, ya, za
+            };
+
+            const std::array<float, 3> l1{
+                -0.5f, yb, zb
+            };
+
+            // Вершины правой стороны цилиндра
+            const std::array<float, 3> r0{
+                0.5f, ya, za
+            };
+
+            const std::array<float, 3> r1{
+                0.5f, yb, zb
+            };
+
+            // Боковая поверхность цилиндра
+            addTriangle(l0, l1, r1);
+            addTriangle(l0, r1, r0);
+
+            // Левая круглая грань
+            addTriangle(
+                { -0.5f, 0.0f, 0.0f },
+                l1,
+                l0
+            );
+
+            // Правая круглая грань
+            addTriangle(
+                { 0.5f, 0.0f, 0.0f },
+                r0,
+                r1
+            );
+        }
+
+        return {
+            first_index,
+            static_cast<uint32_t>(scene_indices.size())
+                - first_index
+        };
+    }
+
+    // Генерируем геометрию всех типов объектов сцены
+    void createSceneGeometry() {
+
+        // Генерируем нормали исходного тетраэдра
+        generateVertexNormals();
+
+        // Переносим вершины тетраэдра в общий массив
+        scene_vertices.assign(
+            vertices_with_normals.begin(),
+            vertices_with_normals.end()
+        );
+
+        // Переносим индексы тетраэдра
+        scene_indices.assign(
+            expanded_indices.begin(),
+            expanded_indices.end()
+        );
+
+        // Сохраняем диапазон индексов тетраэдра
+        tetrahedron_mesh = {
+            0,
+            static_cast<uint32_t>(scene_indices.size())
+        };
+
+        // Генерируем остальные фигуры
+        box_mesh = createBox(0.5f);
+        nose_mesh = createBox(0.2f);
+        wheel_mesh = createWheel();
+    }
+
     // Максимальное количество используемых текстур
     constexpr uint32_t TEXTURE_COUNT = 3;
 
@@ -180,16 +406,15 @@ namespace application {
     // Наборы дескрипторов для разных материалов
     std::array<VkDescriptorSet, TEXTURE_COUNT> vk_model_texture_sets{};
 
-    // Количество одновременно рисуемых моделей
-    constexpr uint32_t MODEL_COUNT = 3;
+    // Выбранная команда болида и механиков
+    int selected_team = 0;
 
-    // Выбранная текстура для каждой модели
-    std::array<int, MODEL_COUNT> selected_textures = { 0, 1, 2 };
-
-    // Параметры анимированного сэмплирования
-    bool sampling_effect_enabled = true;
-    float sampling_effect_time = 0.0f;
-    float sampling_effect_speed = 1.0f;
+    // Основные цвета команд: Ferrari, Red Bull, McLaren
+    constexpr float team_colors[3][3] = {
+        {0.85f, 0.025f, 0.035f},
+        {0.045f, 0.085f, 0.36f},
+        {1.0f, 0.35f, 0.025f}
+    };
 
 	VkBuffer vk_vertex_buffer = VK_NULL_HANDLE; // создаём переменную типа VkBuffer с названием vk_vertex_buffer; пока буфер не создан, переменная не содержит действительного дескриптора буфера
 	VmaAllocation vk_vertex_buffer_allocation = nullptr; // тип, предоставляемый библиотекой Vulkan Memory Allocator (позволяет управлять выделенной для него памятью); объект, через который VMA управляет выделенной памятью; пока никакая память не выделена
@@ -220,6 +445,69 @@ namespace application {
     VkShaderModule vk_vertex_shader = VK_NULL_HANDLE;
     VkShaderModule vk_fragment_shader = VK_NULL_HANDLE;
 
+    // Разрешение карты теней
+    constexpr uint32_t shadow_map_size = 4096;
+
+    // Ресурсы для генерации карты теней
+    struct ShadowResources {
+
+        // Формат изображения глубины
+        VkFormat depth_image_format = VK_FORMAT_UNDEFINED;
+
+        // Изображение глубины и выделенная для него память
+        VkImage depth_image = VK_NULL_HANDLE;
+        VmaAllocation depth_image_allocation = nullptr;
+
+        // Логическое представление изображения
+        VkImageView depth_image_view = VK_NULL_HANDLE;
+
+        // Uniform Buffer с матрицей проекции теней
+        VkBuffer uniform_buffer = VK_NULL_HANDLE;
+        VmaAllocation uniform_buffer_allocation = nullptr;
+
+        // Указатель на доступную CPU память буфера
+        void* uniform_buffer_memory = nullptr;
+
+        // Набор дескрипторов для генерации теней
+        VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+
+        // Признак того, что карта теней уже была сгенерирована
+        bool initialized = false;
+    };
+
+    // Ресурсы карты теней направленного света
+    ShadowResources shadow{};
+
+    // Ресурсы карты теней прожекторного света
+    ShadowResources spot_shadow{};
+
+    // Вершинный шейдер генерации теней
+    VkShaderModule shadow_vertex_shader = VK_NULL_HANDLE;
+
+    // Графический конвейер генерации теней
+    VkPipeline shadow_pipeline = VK_NULL_HANDLE;
+
+    // Сэмплер со сравнением глубины
+    VkSampler shadow_sampler = VK_NULL_HANDLE;
+
+    // Матрица проекции относительно источника света
+    struct alignas(16) ShadowUniforms {
+        float shadow_projection[16];
+    };
+
+    static_assert(sizeof(ShadowUniforms) == 64);
+
+    // Половина размера области ортографической проекции солнца
+    float shadow_ortho_size = 18.0f;
+
+    // Параметры смещения глубины
+    float shadow_depth_bias_constant = 1.25f;
+    float shadow_depth_bias_slope = 1.0f;
+
+    // Параметры смещения глубины для прожектора
+    float spot_shadow_depth_bias_constant = 1.25f;
+    float spot_shadow_depth_bias_slope = 1.0f;
+
     // Схемы наборов дескрипторов сцены и модели
     VkDescriptorSetLayout vk_scene_descriptor_set_layout = VK_NULL_HANDLE;
     VkDescriptorSetLayout vk_model_descriptor_set_layout = VK_NULL_HANDLE;
@@ -237,7 +525,15 @@ namespace application {
 
     // Общие данные сцены (descriptor set = 0)
     struct alignas(16) SceneUniforms {
+
+        // Матрица проекции относительно камеры
         float view_projection[16];
+
+        // Матрица проекции относительно источника света
+        float shadow_projection[16];
+
+        // Матрица проекции относительно прожектора
+        float spot_shadow_projection[16];
 
         // Положение камеры в мировых координатах
         alignas(16) float camera_position[3];
@@ -248,7 +544,7 @@ namespace application {
         // Цвет и интенсивность направленного света
         alignas(16) float directional_light_color[3];
 
-        // Цвет и интенсивность фонового освещения
+        // Фоновое освещение
         alignas(16) float ambient_light[3];
 
         // Количество точечных источников и прожекторов
@@ -264,18 +560,14 @@ namespace application {
         // Основной цвет материала
         alignas(16) float albedo[3];
 
+        // Необходимость применения текстуры
+        uint32_t use_texture;
+
         // Цвет зеркального блика
         alignas(16) float specular[3];
 
         // Коэффициент блеска материала
         float alpha;
-    };
-
-    // Push-константы для управления текстурным эффектом
-    struct PushConstants {
-        bool shader_flag;
-        uint8_t padding[3]{}; // Добавляем три пустых байта
-        float time;
     };
 
     // Структура точечного источника для Storage Buffer
@@ -287,6 +579,7 @@ namespace application {
     // Проверяем соответствие стандарту std430
     static_assert(sizeof(PointLightGpu) == 32);
     static_assert(offsetof(PointLightGpu, color) == 16);
+    static_assert(offsetof(ModelUniform, use_texture) == 76);
 
     // Параметры источника, доступные пользователю
     struct PointLightSettings {
@@ -299,9 +592,7 @@ namespace application {
     constexpr uint32_t MAX_POINT_LIGHTS = 32;
 
     // Список активных точечных источников
-    std::vector<PointLightSettings> point_lights = {
-        {{2.0f, 1.5f, 2.0f}, {1.0f, 0.8f, 0.6f}, 5.0f}
-    };
+    std::vector<PointLightSettings> point_lights = {};
 
     // Структура прожектора для передачи в Storage Buffer
     struct alignas(16) SpotLightGpu {
@@ -330,77 +621,73 @@ namespace application {
     // Максимальное количество прожекторов в буфере
     constexpr uint32_t MAX_SPOT_LIGHTS = 32;
 
-    // Массив активных прожекторов
+    // Прожектор под навесом пит-бокса
     std::vector<SpotLightSettings> spot_lights = {
         {
-            {0.0f, 0.0f, 3.0f},
-            {1.0f, 1.0f, 0.8f},
-            {0.0f, 0.0f, -1.0f},
-            10.0f,
-            15.0f,
-            35.0f
+            {0.0f, 3.8f, -2.4f},
+            {1.0f, 1.0f, 0.95f},
+            {0.0f, -1.0f, 0.6f},
+            18.0f,
+            30.0f,
+            50.0f
         }
     };
 
     // Проверяем размеры структур для std140
-    static_assert(sizeof(SceneUniforms) == 144);
+    static_assert(sizeof(SceneUniforms) == 272);
+
+    static_assert(
+        offsetof(SceneUniforms, spot_shadow_projection) == 128
+        );
+
+    static_assert(
+        offsetof(SceneUniforms, shadow_projection) == 64
+        );
+
     static_assert(sizeof(ModelUniform) == 96);
 
-    // Положение фигуры по осям X, Y, Z
-    float object_position[3] = { 0.0f, 0.0f, 0.0f };
-
-    // Поворот вокруг осей X, Y, Z
-    float object_rotation[3] = { 0.0f, 0.0f, 0.0f };
-
-    // Масштаб
-    float object_scale = 1.0f;
-
-    // Тип проекции
+    // Тип проекции камеры
     bool use_perspective = true;
 
-    // Положение камеры в мировых координатах
-    float camera_position[3] = { 0.0f, 0.0f, 6.0f };
+    // Начальное положение камеры
+    float camera_position[3] = { 2.8f, 5.2f, 14.0f };
 
-    // Углы поворота камеры вокруг осей X, Y и Z в градусах
-    float camera_rotation[3] = { 0.0f, 0.0f, 0.0f };
+    // Начальные углы поворота камеры
+    float camera_rotation[3] = { -16.3f, 15.3f, 0.0f };
 
-    // Вертикальный угол обзора камеры в градусах (field of view)
-    float camera_fov = 60.0f;
+    // Угол обзора перспективной камеры
+    float camera_fov = 48.0f;
 
-    // Цветовой множитель RGB
-    float object_color[3] = { 1.0f, 1.0f, 1.0f };
-
-
-    // Направление направленного источника света
+    // Параметры направленного источника света
     float light_direction[3] = { -0.5f, -1.0f, -0.5f };
-
-    // Цвет направленного источника света
     float light_color[3] = { 1.0f, 1.0f, 1.0f };
-
-    // Интенсивность направленного источника
     float light_intensity = 1.0f;
 
     // Фоновое освещение
     float ambient_color[3] = { 0.15f, 0.15f, 0.15f };
 
-    // Цвет зеркального блика материала
-    float material_specular[3] = { 1.0f, 1.0f, 1.0f };
-
-    // Коэффициент блеска материала
+    // Параметры зеркального отражения
+    float material_specular[3] = { 0.25f, 0.25f, 0.25f };
     float material_alpha = 32.0f;
 
-    bool animation_enabled = false;
+    // Дополнительное смещение механиков
+    float mechanic_position[3] = { 0.0f, 0.0f, 0.0f };
+
+    // Углы поворота механиков в градусах
+    float mechanic_rotation[3] = { 0.0f, 0.0f, 0.0f };
+
+    // Масштаб механиков
+    float mechanic_scale = 1.0f;
+
+    // Автоматическое вращение механиков
+    bool mechanic_auto_rotation = false;
+
+    // Параметры движения механиков
+    bool animation_enabled = true;
     bool animation_paused = false;
 
     float animation_time = 0.0f;
     float animation_speed = 1.0f;
-
-    float path_radius_x = 0.8f;
-    float path_radius_y = 0.7f;
-    float path_height = 0.6f;
-
-    int path_frequency_y = 2;
-    int path_frequency_z = 3;
 
     // откуда брать данные вершин и как переходить от одной вершины к следующей
     constexpr VkVertexInputBindingDescription vertex_binding{ //структура Vulkan, описывающая источник вершинных данных
@@ -434,6 +721,7 @@ namespace application {
 
     VkShaderModule loadShader(const char* filename) {
         auto& context = graphics::internal::context;
+
 
         // Открываем файл с бинарным кодом шейдера
         std::ifstream file(filename, std::ios::binary | std::ios::ate);
@@ -614,7 +902,7 @@ namespace application {
     Mat4 orthographic(float aspect) {
         Mat4 result{};
 
-        const float halfHeight = 2.5f;
+        const float halfHeight = 7.5f;
         const float halfWidth = halfHeight * aspect;
 
         const float nearPlane = 0.1f;
@@ -627,6 +915,864 @@ namespace application {
         result.data[15] = 1.0f;
 
         return result;
+    }
+
+    // Тип трёхмерного вектора
+    using Vec3 = std::array<float, 3>;
+
+    // Вычитание трёхмерных векторов
+    Vec3 subtract(const Vec3& a, const Vec3& b) {
+        return {
+            a[0] - b[0],
+            a[1] - b[1],
+            a[2] - b[2]
+        };
+    }
+
+    // Скалярное произведение
+    float dot(const Vec3& a, const Vec3& b) {
+        return
+            a[0] * b[0] +
+            a[1] * b[1] +
+            a[2] * b[2];
+    }
+
+    // Векторное произведение
+    Vec3 cross(const Vec3& a, const Vec3& b) {
+        return {
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0]
+        };
+    }
+
+    // Нормализация трёхмерного вектора
+    Vec3 normalize(const Vec3& v) {
+
+        const float length = std::sqrt(dot(v, v));
+
+        // Исключаем деление на ноль
+        if (length < 0.000001f) {
+            return { 0.0f, 0.0f, 0.0f };
+        }
+
+        return {
+            v[0] / length,
+            v[1] / length,
+            v[2] / length
+        };
+    }
+
+    // Матрица вида камеры, направленной на заданную точку
+    Mat4 lookAt(
+        const Vec3& eye,
+        const Vec3& target
+    ) {
+        // Направление взгляда камеры
+        const Vec3 forward =
+            normalize(subtract(target, eye));
+
+        // Исходное направление вверх
+        Vec3 up = { 0.0f, 1.0f, 0.0f };
+
+        // Если направление взгляда почти вертикальное,
+        // выбираем другой вспомогательный вектор
+        if (std::abs(dot(forward, up)) > 0.999f) {
+            up = { 0.0f, 0.0f, 1.0f };
+        }
+
+        // Направление вправо
+        const Vec3 right =
+            normalize(cross(forward, up));
+
+        // Уточнённое направление вверх
+        const Vec3 camera_up =
+            cross(right, forward);
+
+        // Формируем матрицу вида
+        Mat4 result = identity();
+
+        result.data[0] = right[0];
+        result.data[4] = right[1];
+        result.data[8] = right[2];
+
+        result.data[1] = camera_up[0];
+        result.data[5] = camera_up[1];
+        result.data[9] = camera_up[2];
+
+        result.data[2] = -forward[0];
+        result.data[6] = -forward[1];
+        result.data[10] = -forward[2];
+
+        // Учитываем положение камеры
+        result.data[12] = -dot(right, eye);
+        result.data[13] = -dot(camera_up, eye);
+        result.data[14] = dot(forward, eye);
+
+        return result;
+    }
+
+    // Ортографическая матрица для направленного света
+    Mat4 shadowOrthographic(float half_size) {
+
+        Mat4 result{};
+
+        // Границы объёма проекции по глубине
+        const float nearPlane = 0.0f;
+        const float farPlane = 80.0f;
+
+        // Карта теней квадратная, поэтому размеры
+        // области по X и Y одинаковы
+        result.data[0] = 1.0f / half_size;
+
+        // Инвертируем ось Y для Vulkan
+        result.data[5] = -1.0f / half_size;
+
+        // Преобразуем глубину в диапазон от 0 до 1
+        result.data[10] =
+            1.0f / (nearPlane - farPlane);
+
+        result.data[14] =
+            nearPlane / (nearPlane - farPlane);
+
+        result.data[15] = 1.0f;
+
+        return result;
+    }
+
+    // Формируем матрицу проекции направленного света
+    Mat4 calculateShadowMatrix() {
+
+        // Нормализуем направление распространения света
+        Vec3 direction = normalize({
+            light_direction[0],
+            light_direction[1],
+            light_direction[2]
+            });
+
+        // Обрабатываем нулевое направление света
+        if (dot(direction, direction) < 0.000001f) {
+            direction = { 0.0f, -1.0f, 0.0f };
+        }
+
+        // Центр области теней следует за камерой
+        const Vec3 target = {
+            camera_position[0],
+            camera_position[1],
+            camera_position[2]
+        };
+
+        // Удаляем виртуальную камеру в сторону солнца
+        constexpr float light_distance = 40.0f;
+
+        const Vec3 light_position = {
+            target[0] - direction[0] * light_distance,
+            target[1] - direction[1] * light_distance,
+            target[2] - direction[2] * light_distance
+        };
+
+        // Матрица вида со стороны источника света
+        const Mat4 light_view =
+            lookAt(light_position, target);
+
+        // Ортографическая проекция источника света
+        const Mat4 light_projection =
+            shadowOrthographic(shadow_ortho_size);
+
+        // Формируем итоговую матрицу проекции теней
+        return multiply(light_projection, light_view);
+    }
+
+    // Формируем матрицу проекции прожекторного источника
+    Mat4 calculateSpotShadowMatrix(bool& valid) {
+
+        valid = false;
+
+        // Если прожекторов нет, возвращаем единичную матрицу
+        if (spot_lights.empty()) {
+            return identity();
+        }
+
+        // Используем первый прожектор сцены
+        const SpotLightSettings& spot = spot_lights[0];
+
+        // Положение прожектора в мировом пространстве
+        const Vec3 light_position = {
+            spot.position[0],
+            spot.position[1],
+            spot.position[2]
+        };
+
+        // Исходное направление прожектора
+        const Vec3 raw_direction = {
+            spot.direction[0],
+            spot.direction[1],
+            spot.direction[2]
+        };
+
+        // Проверяем корректность направления
+        if (dot(raw_direction, raw_direction) < 0.00000001f) {
+            return identity();
+        }
+
+        // Нормализуем направление прожектора
+        const Vec3 direction = normalize(raw_direction);
+
+        // Определяем точку, на которую направлен прожектор
+        const Vec3 target = {
+            light_position[0] + direction[0],
+            light_position[1] + direction[1],
+            light_position[2] + direction[2]
+        };
+
+        // Формируем матрицу вида со стороны прожектора
+        const Mat4 light_view =
+            lookAt(light_position, target);
+
+        // Полный угол обзора равен удвоенному внешнему углу
+        const float fov = spot.outer_angle * 2.0f;
+
+        // Используем перспективную проекцию
+        // Соотношение сторон равно единице,
+        // поскольку карта теней квадратная
+        const Mat4 light_projection =
+            perspective(1.0f, fov);
+
+        valid = true;
+
+        // Формируем итоговую матрицу проекции теней
+        return multiply(light_projection, light_view);
+    }
+
+    // Данные отдельного объекта сцены
+    struct SceneObject {
+        MeshRange mesh;
+        Mat4 model;
+        std::array<float, 3> color;
+        bool use_texture;
+    };
+
+    // Список всех объектов сцены
+    std::vector<SceneObject> scene_objects;
+
+    // Неравномерное масштабирование по трём осям
+    Mat4 scaling(float x, float y, float z) {
+        Mat4 result = identity();
+
+        result.data[0] = x;
+        result.data[5] = y;
+        result.data[10] = z;
+
+        return result;
+    }
+
+    // Добавляем объект с собственным положением,
+    // размерами и материалом
+    void addObject(
+        MeshRange mesh,
+        float x, float y, float z,
+        float sx, float sy, float sz,
+        std::array<float, 3> color,
+        bool textured = false
+    ) {
+        const Mat4 model = multiply(
+            translation(x, y, z),
+            scaling(sx, sy, sz)
+        );
+
+        scene_objects.push_back({
+            mesh,
+            model,
+            color,
+            textured
+            });
+    }
+
+    // Формируем список всех объектов сцены
+    void updateSceneObjects() {
+
+        scene_objects.clear();
+
+        // Цвет выбранной команды
+        const auto& c = team_colors[selected_team];
+
+        const std::array<float, 3> team{
+            c[0], c[1], c[2]
+        };
+
+        // Цвета остальных материалов
+        const std::array<float, 3> dark{
+            0.055f, 0.055f, 0.065f
+        };
+
+        const std::array<float, 3> metal{
+            0.40f, 0.42f, 0.45f
+        };
+
+        const std::array<float, 3> red{
+            0.75f, 0.04f, 0.03f
+        };
+
+        const std::array<float, 3> white{
+            0.85f, 0.85f, 0.85f
+        };
+
+        const std::array<float, 3> yellow{
+            0.95f, 0.75f, 0.08f
+        };
+
+        // Окружение пит-бокса
+
+        // Пол
+        addObject(
+            box_mesh,
+            0.0f, -0.10f, 0.0f,
+            14.0f, 0.2f, 12.0f,
+            { 0.38f, 0.39f, 0.41f }
+        );
+
+        // Задняя стенка
+        addObject(
+            box_mesh,
+            0.0f, 2.1f, -5.7f,
+            14.0f, 4.2f, 0.2f,
+            metal
+        );
+
+        // Навес
+        addObject(
+            box_mesh,
+            0.0f, 4.25f, -4.0f,
+            14.0f, 0.25f, 3.6f,
+            metal
+        );
+
+        // Опоры навеса и боковые ограждения
+        for (float x : {-6.5f, 6.5f}) {
+
+            // Опора навеса
+            addObject(
+                box_mesh,
+                x, 2.1f, -2.3f,
+                0.25f, 4.2f, 0.25f,
+                metal
+            );
+
+            // Красно-белые секции ограждений
+            for (int i = 0; i < 6; ++i) {
+                addObject(
+                    box_mesh,
+                    x, 0.35f, -1.3f + i * 1.1f,
+                    0.40f, 0.70f, 1.08f,
+                    i % 2 ? white : red
+                );
+            }
+        }
+
+        // Продольная разметка рабочей зоны
+        for (float x : {-4.1f, 4.1f}) {
+            addObject(
+                box_mesh,
+                x, 0.015f, 0.0f,
+                0.08f, 0.025f, 6.6f,
+                yellow
+            );
+        }
+
+        // Поперечная разметка рабочей зоны
+        for (float z : {-3.3f, 3.3f}) {
+            addObject(
+                box_mesh,
+                0.0f, 0.015f, z,
+                8.2f, 0.025f, 0.08f,
+                yellow
+            );
+        }
+
+        // Болид Формулы-1
+
+        // Основной корпус
+        addObject(
+            box_mesh,
+            0.0f, 0.48f, -0.35f,
+            1.02f, 0.48f, 3.1f,
+            team
+        );
+
+        // Сужающийся нос болида
+        addObject(
+            nose_mesh,
+            0.0f, 0.41f, 1.55f,
+            0.90f, 0.30f, 1.55f,
+            team
+        );
+
+        // Боковые понтоны
+        for (float x : {-0.65f, 0.65f}) {
+            addObject(
+                box_mesh,
+                x, 0.47f, -0.35f,
+                0.50f, 0.36f, 1.65f,
+                team
+            );
+        }
+
+        // Кокпит пилота
+        addObject(
+            box_mesh,
+            0.0f, 0.77f, -0.35f,
+            0.56f, 0.15f, 0.90f,
+            dark
+        );
+
+        // Воздухозаборник позади кокпита
+        addObject(
+            box_mesh,
+            0.0f, 0.93f, -0.98f,
+            0.42f, 0.50f, 0.45f,
+            team
+        );
+
+        // Переднее антикрыло
+        addObject(
+            box_mesh,
+            0.0f, 0.25f, 2.27f,
+            2.50f, 0.14f, 0.40f,
+            team
+        );
+
+        // Заднее антикрыло
+        addObject(
+            box_mesh,
+            0.0f, 1.03f, -2.03f,
+            2.40f, 0.15f, 0.40f,
+            team
+        );
+
+        // Крепления заднего антикрыла
+        for (float x : {-0.4f, 0.4f}) {
+            addObject(
+                box_mesh,
+                x, 0.73f, -2.03f,
+                0.12f, 0.60f, 0.25f,
+                dark
+            );
+        }
+
+        // Передняя и задняя пары колёс
+        for (float z : {-1.45f, 1.45f}) {
+
+            // Ось колёс
+            addObject(
+                box_mesh,
+                0.0f, 0.52f, z,
+                2.0f, 0.12f, 0.16f,
+                dark
+            );
+
+            for (float x : {-1.02f, 1.02f}) {
+
+                // Шина
+                addObject(
+                    wheel_mesh,
+                    x, 0.52f, z,
+                    0.50f, 1.04f, 1.04f,
+                    dark
+                );
+
+                // Колёсный диск
+                addObject(
+                    wheel_mesh,
+                    x + (x < 0 ? -0.26f : 0.26f),
+                    0.52f, z,
+                    0.05f, 0.56f, 0.56f,
+                    metal
+                );
+            }
+        }
+
+        // Механики
+
+        for (int i = 0; i < 4; ++i) {
+
+            // Выбираем сторону болида
+            const float side =
+                i % 2 ? 1.0f : -1.0f;
+
+            // Выбираем переднее или заднее колесо
+            const float z =
+                i < 2 ? 1.45f : -1.45f;
+
+            // Индивидуальный сдвиг времени
+            const float t =
+                animation_time + i * 0.25f;
+
+            // Коэффициент приближения к колесу
+            const float progress = animation_enabled
+                ? 0.5f - 0.5f * std::cos(t * 1.5f)
+                : 0.0f;
+
+            // Перемещение между дальней и ближней точками
+            const float x = side *
+                (3.4f + (1.90f - 3.4f) * progress);
+
+            // Рассчитываем размер механика
+            const float scale = 0.38f * mechanic_scale;
+
+            // Переводим градусы в радианы
+            constexpr float degToRad =
+                3.14159265f / 180.0f;
+
+            // Вычисляем углы поворота
+            const float angleX =
+                mechanic_rotation[0] * degToRad;
+
+            const float angleY =
+                mechanic_rotation[1] * degToRad +
+                (mechanic_auto_rotation ? animation_time : 0.0f);
+
+            const float angleZ =
+                mechanic_rotation[2] * degToRad;
+
+            // Формируем общую матрицу вращения
+            const Mat4 rotation = multiply(
+                rotationZ(angleZ),
+                multiply(
+                    rotationY(angleY),
+                    rotationX(angleX)
+                )
+            );
+
+            // Формируем матрицу преобразования модели
+            const Mat4 model = multiply(
+                translation(
+                    x + mechanic_position[0],
+                    scale + mechanic_position[1],
+                    z + mechanic_position[2]
+                ),
+                multiply(
+                    rotation,
+                    scaling(scale)
+                )
+            );
+
+            // Добавляем механика в список объектов сцены
+            scene_objects.push_back({
+                tetrahedron_mesh,
+                model,
+                {1.0f, 1.0f, 1.0f},
+                true
+                });
+        }
+    }
+
+    // Создаём ресурсы карты теней указанного источника света
+    bool createShadowResources(
+        ShadowResources& shadow_map,
+        uint32_t sampler_binding
+    ) {
+
+        auto& context = graphics::internal::context;
+
+        // Выбор формата изображения глубины
+
+        const VkFormat candidates[] = {
+            VK_FORMAT_D32_SFLOAT,
+            VK_FORMAT_D16_UNORM,
+        };
+
+        for (const auto& format : candidates) {
+
+            VkFormatProperties3 properties3{
+                .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3,
+            };
+
+            VkFormatProperties2 properties{
+                .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+                .pNext = &properties3,
+            };
+
+            // Получаем поддерживаемые возможности формата
+            vkGetPhysicalDeviceFormatProperties2(
+                context.physical_device,
+                format,
+                &properties
+            );
+
+            // Формат должен поддерживать запись глубины,
+            // сэмплирование и сравнение глубины
+            const VkFormatFeatureFlags2 required_features =
+                VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT |
+                VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+                VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
+
+            if ((properties3.optimalTilingFeatures &
+                required_features) == required_features) {
+
+                shadow_map.depth_image_format = format;
+                break;
+            }
+        }
+
+        if (shadow_map.depth_image_format == VK_FORMAT_UNDEFINED) {
+            std::cerr << "Failed to select shadow map format\n";
+            return false;
+        }
+
+        // Создание изображения глубины
+
+        const VkImageCreateInfo shadow_depth_info{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+
+            .imageType = VK_IMAGE_TYPE_2D,
+
+            .format = shadow_map.depth_image_format,
+
+            // Квадратная текстура размером 4096 x 4096
+            .extent = {
+                shadow_map_size,
+                shadow_map_size,
+                1
+            },
+
+            .mipLevels = 1,
+            .arrayLayers = 1,
+
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+
+            // Запись глубины и последующее чтение из шейдера
+            .usage =
+                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_SAMPLED_BIT,
+
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+
+        const VmaAllocationCreateInfo shadow_allocation_info{
+            .usage = VMA_MEMORY_USAGE_AUTO,
+        };
+
+        // Создаём изображение и выделяем для него память
+        if (vmaCreateImage(
+            context.allocator,
+            &shadow_depth_info,
+            &shadow_allocation_info,
+            &shadow_map.depth_image,
+            &shadow_map.depth_image_allocation,
+            nullptr
+        ) != VK_SUCCESS) {
+
+            std::cerr << "Failed to create shadow depth image\n";
+            return false;
+        }
+
+        // Создание представления изображения
+
+        const VkImageViewCreateInfo shadow_depth_view_info{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+
+            .image = shadow_map.depth_image,
+
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+
+            .format = shadow_map.depth_image_format,
+
+            .subresourceRange = {
+                // Используем только компонент глубины
+                .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+
+                .baseMipLevel = 0,
+                .levelCount = 1,
+
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+        };
+
+        if (vkCreateImageView(
+            context.device,
+            &shadow_depth_view_info,
+            nullptr,
+            &shadow_map.depth_image_view
+        ) != VK_SUCCESS) {
+
+            std::cerr << "Failed to create shadow image view\n";
+            return false;
+        }
+
+        // Создание специального сэмплера
+
+        const VkSamplerCreateInfo shadow_sampler_info{
+            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+
+            .magFilter = VK_FILTER_LINEAR,
+            .minFilter = VK_FILTER_LINEAR,
+
+            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+
+            // При выходе за пределы текстуры используем бортик
+            .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+
+            // Включаем сравнение глубины
+            .compareEnable = VK_TRUE,
+
+            // Сравниваем глубину точки с глубиной в текстуре
+            .compareOp = VK_COMPARE_OP_LESS,
+
+            // Глубина за пределами текстуры равна единице
+            .borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
+        };
+
+        // Создаём общий сэмплер только один раз
+        if (shadow_sampler == VK_NULL_HANDLE) {
+
+            if (vkCreateSampler(
+                context.device,
+                &shadow_sampler_info,
+                nullptr,
+                &shadow_sampler
+            ) != VK_SUCCESS) {
+
+                std::cerr << "Failed to create shadow sampler\n";
+                return false;
+            }
+        }
+        // Uniform Buffer матрицы проекции теней
+
+        const VkBufferCreateInfo shadow_uniform_info{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+
+            .size = sizeof(ShadowUniforms),
+
+            .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+
+        const VmaAllocationCreateInfo uniform_allocation_info{
+            .flags =
+                VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+
+            .usage = VMA_MEMORY_USAGE_AUTO,
+        };
+
+        VmaAllocationInfo uniform_allocation_result{};
+
+        // Создаём буфер с доступной CPU памятью
+        if (vmaCreateBuffer(
+            context.allocator,
+            &shadow_uniform_info,
+            &uniform_allocation_info,
+            &shadow_map.uniform_buffer,
+            &shadow_map.uniform_buffer_allocation,
+            &uniform_allocation_result
+        ) != VK_SUCCESS) {
+
+            std::cerr << "Failed to create shadow uniform buffer\n";
+            return false;
+        }
+
+        // Сохраняем адрес памяти для обновления матрицы
+        shadow_map.uniform_buffer_memory =
+            uniform_allocation_result.pMappedData;
+
+        // Выделение набора дескрипторов
+
+        const VkDescriptorSetAllocateInfo shadow_allocate_info{
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+
+            .descriptorPool = vk_descriptor_pool,
+
+            .descriptorSetCount = 1,
+
+            // Переиспользуем существующую схему сцены
+            .pSetLayouts = &vk_scene_descriptor_set_layout,
+        };
+
+        if (vkAllocateDescriptorSets(
+            context.device,
+            &shadow_allocate_info,
+            &shadow_map.descriptor_set
+        ) != VK_SUCCESS) {
+
+            std::cerr << "Failed to allocate shadow descriptor set\n";
+            return false;
+        }
+
+        // Описываем Uniform Buffer карты теней
+        const VkDescriptorBufferInfo shadow_buffer_descriptor{
+            .buffer = shadow_map.uniform_buffer,
+
+            .offset = 0,
+
+            .range = sizeof(ShadowUniforms),
+        };
+
+        // Привязываем новый буфер вместо обычного буфера сцены
+        const VkWriteDescriptorSet shadow_descriptor_write{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+
+            .dstSet = shadow_map.descriptor_set,
+
+            .dstBinding = 0,
+
+            .descriptorCount = 1,
+
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+
+            .pBufferInfo = &shadow_buffer_descriptor,
+        };
+
+        vkUpdateDescriptorSets(
+            context.device,
+            1,
+            &shadow_descriptor_write,
+            0,
+            nullptr
+        );
+
+        // Описываем текстуру карты теней и её сэмплер
+        const VkDescriptorImageInfo shadow_image_descriptor{
+            .sampler = shadow_sampler,
+
+            .imageView = shadow_map.depth_image_view,
+
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+
+        // Привязываем карту теней к нужному дескриптору сцены
+        const VkWriteDescriptorSet shadow_image_write{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+
+            .dstSet = vk_scene_descriptor_set,
+
+            .dstBinding = sampler_binding,
+
+            .descriptorCount = 1,
+
+            .descriptorType =
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+
+            .pImageInfo = &shadow_image_descriptor,
+        };
+
+        // Обновляем дескриптор карты теней
+        vkUpdateDescriptorSets(
+            context.device,
+            1,
+            &shadow_image_write,
+            0,
+            nullptr
+        );
+
+        return true;
     }
 
     bool createGraphicsPipeline() {
@@ -727,21 +1873,11 @@ namespace application {
             vk_model_descriptor_set_layout,
         };
 
-        // Определяем область push-констант для фрагментного шейдера
-        const VkPushConstantRange sampling_push_constant_range{
-            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
-            .offset = 0,
-            .size = (sizeof(PushConstants) + sizeof(uint32_t) - 1) &
-                    ~(sizeof(uint32_t) - 1),
-        };
-
         // Описываем компоновку графического конвейера
         const VkPipelineLayoutCreateInfo pipeline_layout_info{
             .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
             .setLayoutCount = 2,
             .pSetLayouts = descriptor_layouts,
-            .pushConstantRangeCount = 1,
-            .pPushConstantRanges = &sampling_push_constant_range,
         };
 
         if (vkCreatePipelineLayout(
@@ -791,14 +1927,239 @@ namespace application {
         return true;
     }
 
+    // Создаём графический конвейер для генерации карты теней
+    bool createShadowPipeline() {
+
+        auto& context = graphics::internal::context;
+
+        // Загружаем единственный вершинный шейдер
+        shadow_vertex_shader =
+            loadShader("shaders/shadowmapping.vert.spv");
+
+        if (shadow_vertex_shader == VK_NULL_HANDLE) {
+            return false;
+        }
+
+        // Шейдерные стадии
+
+        const VkPipelineShaderStageCreateInfo stage_infos[] = {
+            {
+                .sType =
+                    VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+
+                .stage = VK_SHADER_STAGE_VERTEX_BIT,
+
+                .module = shadow_vertex_shader,
+
+                .pName = "main",
+            },
+        };
+
+        // Входные данные вершин
+
+        // Используем только координаты вершины
+        const VkVertexInputAttributeDescription attributes[] = {
+            {
+                .location = 0,
+
+                .binding = 0,
+
+                .format = VK_FORMAT_R32G32B32_SFLOAT,
+
+                .offset = offsetof(Vertex, position),
+            },
+        };
+
+        const VkPipelineVertexInputStateCreateInfo input_state_info{
+            .sType =
+                VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+
+            .vertexBindingDescriptionCount = 1,
+
+            .pVertexBindingDescriptions = &vertex_binding,
+
+            .vertexAttributeDescriptionCount =
+                sizeof(attributes) / sizeof(attributes[0]),
+
+            .pVertexAttributeDescriptions = attributes,
+        };
+
+        // Сборка примитивов
+
+        const VkPipelineInputAssemblyStateCreateInfo assembly_state_info{
+            .sType =
+                VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        };
+
+        // Область вывода
+
+        const VkPipelineViewportStateCreateInfo viewport_info{
+            .sType =
+                VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+
+            .viewportCount = 1,
+
+            .scissorCount = 1,
+        };
+
+        // Растеризация
+
+        const VkPipelineRasterizationStateCreateInfo raster_info{
+            .sType =
+                VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+
+            .polygonMode = VK_POLYGON_MODE_FILL,
+
+            .cullMode = VK_CULL_MODE_NONE,
+
+            .frontFace = VK_FRONT_FACE_CLOCKWISE,
+
+            // Включаем смещение при записи глубины
+            .depthBiasEnable = VK_TRUE,
+
+            .lineWidth = 1.0f,
+        };
+
+        // Мультисэмплинг
+
+        const VkPipelineMultisampleStateCreateInfo sample_info{
+            .sType =
+                VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+
+            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+        };
+
+        // Тестирование и запись глубины
+
+        const VkPipelineDepthStencilStateCreateInfo depth_info{
+            .sType =
+                VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+
+            // Включаем тестирование глубины
+            .depthTestEnable = VK_TRUE,
+
+            // Включаем запись глубины
+            .depthWriteEnable = VK_TRUE,
+
+            // Сохраняем ближайшие к источнику поверхности
+            .depthCompareOp = VK_COMPARE_OP_LESS,
+        };
+
+        // Смешивание цветов
+
+        const VkPipelineColorBlendStateCreateInfo blend_info{
+            .sType =
+                VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+
+            // Цветовые изображения не используются
+            .attachmentCount = 0,
+
+            .pAttachments = nullptr,
+        };
+
+        // Динамические параметры конвейера
+
+        const VkDynamicState dyn_states[] = {
+            VK_DYNAMIC_STATE_VIEWPORT,
+
+            VK_DYNAMIC_STATE_SCISSOR,
+
+            // Позволяем изменять смещение глубины при отрисовке
+            VK_DYNAMIC_STATE_DEPTH_BIAS,
+        };
+
+        const VkPipelineDynamicStateCreateInfo dyn_state_info{
+            .sType =
+                VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+
+            .dynamicStateCount =
+                sizeof(dyn_states) / sizeof(dyn_states[0]),
+
+            .pDynamicStates = dyn_states,
+        };
+
+        // Форматы изображений Dynamic Rendering
+
+        const VkPipelineRenderingCreateInfo format_info{
+            .sType =
+                VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+
+            // Цветовые изображения отсутствуют
+            .colorAttachmentCount = 0,
+
+            // Используем только текстуру глубины
+            .depthAttachmentFormat = shadow.depth_image_format,
+        };
+
+        // Создание графического конвейера
+
+        const VkGraphicsPipelineCreateInfo info{
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+
+            // Передаём информацию для динамического рендеринга
+            .pNext = &format_info,
+
+            .stageCount =
+                sizeof(stage_infos) / sizeof(stage_infos[0]),
+
+            .pStages = stage_infos,
+
+            .pVertexInputState = &input_state_info,
+
+            .pInputAssemblyState = &assembly_state_info,
+
+            .pViewportState = &viewport_info,
+
+            .pRasterizationState = &raster_info,
+
+            .pMultisampleState = &sample_info,
+
+            .pDepthStencilState = &depth_info,
+
+            .pColorBlendState = &blend_info,
+
+            .pDynamicState = &dyn_state_info,
+
+            // Используем существующую компоновку конвейера
+            .layout = vk_pipeline_layout,
+
+            // Dynamic Rendering не требует объекта Render Pass
+            .renderPass = VK_NULL_HANDLE,
+        };
+
+        if (vkCreateGraphicsPipelines(
+            context.device,
+            VK_NULL_HANDLE,
+            1,
+            &info,
+            nullptr,
+            &shadow_pipeline
+        ) != VK_SUCCESS) {
+
+            std::cerr << "Failed to create shadow pipeline\n";
+            return false;
+        }
+
+        return true;
+    }
+
 	bool initialize() {
         auto& context = graphics::internal::context;
 
-        // Пути к изображениям
+        /* Пути к изображениям (3 ЛР)
         const char* texture_paths[TEXTURE_COUNT] = {
             "textures/example.png",
             "textures/mountain.png",
             "textures/fire.png"
+        };*/
+
+        // Текстуры команд Формулы-1 (4 ЛР)
+        const char* texture_paths[TEXTURE_COUNT] = {
+            "textures/ferrari.png",
+            "textures/redbull.png",
+            "textures/mclaren.png"
         };
 
         // Общий staging-буфер для загрузки всех текстур
@@ -1232,15 +2593,16 @@ namespace application {
             vk_buffer_staging_allocation
         );
 
-        // Генерируем нормали до создания вершинного буфера
-        generateVertexNormals();
+        // Генерируем геометрию всех объектов сцены
+        createSceneGeometry();
 
-        // Размеры новых массивов вершин и индексов
+        // Размер общего массива вершин
         const std::size_t vertex_data_size =
-            vertices_with_normals.size() * sizeof(Vertex);
+            scene_vertices.size() * sizeof(Vertex);
 
+        // Размер общего массива индексов
         const std::size_t index_data_size =
-            expanded_indices.size() * sizeof(uint32_t);
+            scene_indices.size() * sizeof(uint32_t);
 
         // Создаём вершинный буфер в памяти GPU
         const VkBufferCreateInfo vertex_buffer_info{
@@ -1337,17 +2699,15 @@ namespace application {
             return false;
         }
 
-        // Копируем вершины в промежуточный буфер
         std::memcpy(
             geometry_staging_memory + vertices_offset,
-            vertices_with_normals.data(),
+            scene_vertices.data(),
             vertex_data_size
         );
 
-        // Копируем индексы в тот же промежуточный буфер
         std::memcpy(
             geometry_staging_memory + indices_offset,
-            expanded_indices.data(),
+            scene_indices.data(),
             index_data_size
         );
 
@@ -1655,11 +3015,37 @@ namespace application {
             .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
         };
 
-        // Все ресурсы набора дескрипторов сцены
+        // Привязка текстуры глубины с картой теней
+        const VkDescriptorSetLayoutBinding shadow_sampler_binding{
+            .binding = 3,
+
+            .descriptorType =
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+
+            .descriptorCount = 1,
+
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        };
+
+        // Привязка карты теней прожекторного источника
+        const VkDescriptorSetLayoutBinding spot_shadow_sampler_binding{
+            .binding = 4,
+
+            .descriptorType =
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+
+            .descriptorCount = 1,
+
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        };
+
+        // Все привязки ресурсов сцены
         const VkDescriptorSetLayoutBinding scene_bindings[] = {
             scene_ubo_binding,
             point_ssbo_binding,
             spot_ssbo_binding,
+            shadow_sampler_binding,
+            spot_shadow_sampler_binding,
         };
 
         // Привязки ресурсов набора дескрипторов модели
@@ -1683,8 +3069,12 @@ namespace application {
 
         // Описываем схему набора дескрипторов сцены
         const VkDescriptorSetLayoutCreateInfo scene_layout_info{
-            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount = 3,
+            .sType =
+                VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+
+            .bindingCount =
+                sizeof(scene_bindings) / sizeof(scene_bindings[0]),
+
             .pBindings = scene_bindings,
         };
 
@@ -1715,30 +3105,39 @@ namespace application {
             return false;
         }
 
-        // Пул дескрипторов для сцены и трёх материалов (выделение дескрипторов)
+        // Пул дескрипторов сцены, карт теней и материалов
         const VkDescriptorPoolSize descriptor_pool_sizes[] = {
             {
-				.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, // Сцена
-                .descriptorCount = 1,
+                // Основная сцена и две карты теней
+                .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                .descriptorCount = 3,
             },
             {
-				.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, // Модель
+                // Динамические Uniform Buffer моделей
+                .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
                 .descriptorCount = TEXTURE_COUNT,
             },
             {
-				.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // точечные источники и прожекторы
-                .descriptorCount = 2,
+                // По два Storage Buffer на каждый набор сцены
+                .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                .descriptorCount = 6,
             },
             {
-				.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, // текстуры материалов
-                .descriptorCount = TEXTURE_COUNT,
+                // Текстуры материалов и карты теней
+                .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .descriptorCount = TEXTURE_COUNT + 6,
             },
         };
 
         const VkDescriptorPoolCreateInfo pool_info{
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            .maxSets = TEXTURE_COUNT + 1,
-            .poolSizeCount = 4,
+
+            .maxSets = TEXTURE_COUNT + 3,
+
+            .poolSizeCount =
+                sizeof(descriptor_pool_sizes) /
+                sizeof(descriptor_pool_sizes[0]),
+
             .pPoolSizes = descriptor_pool_sizes,
         };
 
@@ -1939,17 +3338,99 @@ namespace application {
             );
         }
 
+        // Создаём основной графический конвейер
         if (!createGraphicsPipeline()) {
             std::cerr << "Failed to create graphics pipeline\n";
             return false;
         }
 
-		return true;
+        // Создаём ресурсы карты теней солнца
+        if (!createShadowResources(shadow, 3)) {
+            std::cerr << "Failed to create sun shadow resources\n";
+            return false;
+        }
+
+        // Создаём ресурсы карты теней прожектора
+        if (!createShadowResources(spot_shadow, 4)) {
+            std::cerr << "Failed to create spot shadow resources\n";
+            return false;
+        }
+
+        // Создаём конвейер генерации теней
+        if (!createShadowPipeline()) {
+            std::cerr << "Failed to create shadow pipeline\n";
+            return false;
+        }
+
+        return true;
 	}
 
 	void shutdown() { // функция освобождает все ресурсы, которые были созданы в initialize
 		auto& context = graphics::internal::context;
 		vkQueueWaitIdle(context.graphics_queue);
+
+        // Уничтожаем общий графический конвейер генерации теней
+        vkDestroyPipeline(
+            context.device,
+            shadow_pipeline,
+            nullptr
+        );
+
+        // Уничтожаем вершинный шейдер генерации теней
+        vkDestroyShaderModule(
+            context.device,
+            shadow_vertex_shader,
+            nullptr
+        );
+
+        // Уничтожаем сэмплер карты теней
+        vkDestroySampler(
+            context.device,
+            shadow_sampler,
+            nullptr
+        );
+
+        // Уничтожаем представление изображения глубины
+        vkDestroyImageView(
+            context.device,
+            shadow.depth_image_view,
+            nullptr
+        );
+
+        // Уничтожаем изображение глубины и освобождаем память
+        vmaDestroyImage(
+            context.allocator,
+            shadow.depth_image,
+            shadow.depth_image_allocation
+        );
+
+        // Освобождаем Uniform Buffer матрицы проекции теней
+        vmaDestroyBuffer(
+            context.allocator,
+            shadow.uniform_buffer,
+            shadow.uniform_buffer_allocation
+        );
+
+        // Уничтожаем представление карты теней прожектора
+        vkDestroyImageView(
+            context.device,
+            spot_shadow.depth_image_view,
+            nullptr
+        );
+
+        // Уничтожаем изображение глубины прожектора
+        vmaDestroyImage(
+            context.allocator,
+            spot_shadow.depth_image,
+            spot_shadow.depth_image_allocation
+        );
+
+        // Освобождаем Uniform Buffer прожектора
+        vmaDestroyBuffer(
+            context.allocator,
+            spot_shadow.uniform_buffer,
+            spot_shadow.uniform_buffer_allocation
+        );
 
         // Уничтожаем ресурсы всех загруженных текстур
         for (TextureGpu& texture : textures) {
@@ -2051,7 +3532,12 @@ namespace application {
 	//}
 
     void update([[maybe_unused]] double time) {
-        ImGui::Begin("Truncated Tetrahedron");
+        ImGui::SetNextWindowSize(
+            ImVec2(400.0f, 620.0f),
+            ImGuiCond_Once
+        );
+
+        ImGui::Begin("F1 Pit Stop");
 
         // Выбор типа проекции
         if (ImGui::Button("Orthographic")) {
@@ -2077,8 +3563,8 @@ namespace application {
         ImGui::SliderFloat3(
             "Camera Position",
             camera_position,
-            -10.0f,
-            10.0f
+            -20.0f,
+            20.0f
         );
 
         // Управление углами поворота камеры
@@ -2097,78 +3583,77 @@ namespace application {
             110.0f
         );
 
+        // Выбор команды
         ImGui::Separator();
-        ImGui::Text("Object");
+        ImGui::Text("Team");
 
-        // Перемещение по трём осям
+        const char* team_names[] = {
+            "Ferrari",
+            "Red Bull",
+            "McLaren"
+        };
+
+        ImGui::Combo(
+            "Team",
+            &selected_team,
+            team_names,
+            3
+        );
+
+        // Управление преобразованиями механиков
+        ImGui::Separator();
+        ImGui::Text("Mechanics");
+
+        // Дополнительное перемещение механиков
         ImGui::SliderFloat3(
-            "Position",
-            object_position,
+            "Mechanics Position",
+            mechanic_position,
             -2.0f,
             2.0f
         );
 
         // Вращение вокруг трёх осей
         ImGui::SliderFloat3(
-            "Rotation",
-            object_rotation,
+            "Mechanics Rotation",
+            mechanic_rotation,
             -180.0f,
             180.0f
         );
 
-        // Масштаб
+        // Изменение размера механиков
         ImGui::SliderFloat(
-            "Scale",
-            &object_scale,
+            "Mechanics Scale",
+            &mechanic_scale,
             0.2f,
             2.0f
         );
+
+        // Автоматическое вращение вокруг оси Y
+        ImGui::Checkbox(
+            "Auto Rotation",
+            &mechanic_auto_rotation
+        );
+
+        // Сброс преобразований механиков
+        if (ImGui::Button("Reset Mechanics")) {
+
+            for (int i = 0; i < 3; ++i) {
+                mechanic_position[i] = 0.0f;
+                mechanic_rotation[i] = 0.0f;
+            }
+
+            mechanic_scale = 1.0f;
+            mechanic_auto_rotation = false;
+        }
 
         // Параметры материала
         ImGui::Separator();
         ImGui::Text("Material");
 
-        // Названия доступных текстур
-        const char* texture_names[] = {
-            "Default",
-            "Mountain",
-            "Fire"
-        };
-
-        // Выбираем текстуру отдельно для каждой модели
-        for (uint32_t i = 0; i < MODEL_COUNT; ++i) {
-            ImGui::PushID(static_cast<int>(i));
-
-            ImGui::Text("Model %u", i + 1);
-
-            ImGui::Combo(
-                "Texture",
-                &selected_textures[i],
-                texture_names,
-                TEXTURE_COUNT
-            );
-
-            ImGui::PopID();
-        }
-
-        // Управление нетривиальным сэмплированием центральной модели
-        ImGui::Separator();
-        ImGui::Text("Animated Texture Sampling");
-
-        ImGui::Checkbox(
-            "Enable Sampling Effect",
-            &sampling_effect_enabled
+        ImGui::ColorEdit3(
+            "Specular",
+            material_specular
         );
-
-        ImGui::SliderFloat(
-            "Sampling Speed",
-            &sampling_effect_speed,
-            0.1f,
-            4.0f
-        );
-
-        ImGui::ColorEdit3("Albedo", object_color);
-        ImGui::ColorEdit3("Specular", material_specular);
 
         ImGui::SliderFloat(
             "Shininess",
@@ -2198,6 +3683,72 @@ namespace application {
         );
 
         ImGui::ColorEdit3("Ambient Light", ambient_color);
+
+        // Настройки карты теней
+
+        ImGui::Separator();
+        ImGui::Text("Shadow Mapping");
+
+        // Размер области ортографической проекции
+        ImGui::SliderFloat(
+            "Shadow Ortho Size",
+            &shadow_ortho_size,
+            2.0f,
+            40.0f
+        );
+
+        // Постоянная составляющая смещения глубины
+        ImGui::SliderFloat(
+            "Depth Bias Constant",
+            &shadow_depth_bias_constant,
+            0.0f,
+            10.0f
+        );
+
+        // Смещение, зависящее от наклона поверхности
+        ImGui::SliderFloat(
+            "Depth Bias Slope",
+            &shadow_depth_bias_slope,
+            0.0f,
+            10.0f
+        );
+
+        // Восстанавливаем начальные настройки теней
+        if (ImGui::Button("Reset Shadows")) {
+
+            shadow_ortho_size = 18.0f;
+
+            shadow_depth_bias_constant = 1.25f;
+
+            shadow_depth_bias_slope = 1.0f;
+        }
+
+        // Настройки карты теней прожектора
+        ImGui::Separator();
+        ImGui::Text("Spot Light Shadows");
+
+        if (!spot_lights.empty()) {
+            ImGui::Text("Source: Spot Light 1");
+
+            ImGui::SliderFloat(
+                "Spot Bias Constant",
+                &spot_shadow_depth_bias_constant,
+                0.0f,
+                10.0f
+            );
+
+            ImGui::SliderFloat(
+                "Spot Bias Slope",
+                &spot_shadow_depth_bias_slope,
+                0.0f,
+                10.0f
+            );
+
+            if (ImGui::Button("Reset Spot Shadows")) {
+                spot_shadow_depth_bias_constant = 1.25f;
+                spot_shadow_depth_bias_slope = 1.0f;
+            }
+        }
 
         ImGui::Separator();
         ImGui::Text("Point Lights");
@@ -2258,12 +3809,12 @@ namespace application {
             spot_lights.size() < MAX_SPOT_LIGHTS) {
 
             spot_lights.push_back({
-                {0.0f, 0.0f, 3.0f},
-                {1.0f, 1.0f, 1.0f},
-                {0.0f, 0.0f, -1.0f},
-                10.0f,
-                15.0f,
-                35.0f
+                    {0.0f, 3.8f, -2.4f},  // Положение
+                    {1.0f, 1.0f, 1.0f},   // Цвет
+                    {0.0f, -1.0f, 0.6f},  // Направление
+                    18.0f,                // Интенсивность
+                    30.0f,                // Внутренний угол
+                    50.0f                 // Внешний угол
                 });
         }
 
@@ -2339,41 +3890,334 @@ namespace application {
         ImGui::PopID();
 
 
+        // Управление движением механиков
         ImGui::Separator();
         ImGui::Text("Animation");
 
-        // Включение движения
-        ImGui::Checkbox("Animation", &animation_enabled);
+        ImGui::Checkbox(
+            "Animation",
+            &animation_enabled
+        );
 
-        // Пауза или продолжение
-        if (ImGui::Button(animation_paused ? "Resume" : "Pause")) {
+        // Приостанавливаем или продолжаем движение
+        if (ImGui::Button(
+            animation_paused ? "Resume" : "Pause"
+        )) {
             animation_paused = !animation_paused;
         }
 
-        // Скорость движения
-        ImGui::SliderFloat("Speed", &animation_speed, 0.1f, 3.0f);
+        // Возвращаем механиков в начальное положение
+        ImGui::SameLine();
 
-        // Параметры траектории
-        ImGui::SliderFloat("Radius X", &path_radius_x, 0.0f, 1.5f);
-        ImGui::SliderFloat("Radius Y", &path_radius_y, 0.0f, 1.5f);
-        ImGui::SliderFloat("Height", &path_height, 0.0f, 1.0f);
-
-        // Частоты колебаний
-        ImGui::SliderInt("Frequency Y", &path_frequency_y, 1, 5);
-        ImGui::SliderInt("Frequency Z", &path_frequency_z, 1, 5);
-
-        // Обновление времени движения
-        if (animation_enabled && !animation_paused) {
-            animation_time += ImGui::GetIO().DeltaTime * animation_speed;
+        if (ImGui::Button("Reset")) {
+            animation_time = 0.0f;
         }
 
-        // Отдельно обновляем время текстурного эффекта
-        if (sampling_effect_enabled) {
-            sampling_effect_time +=
-                ImGui::GetIO().DeltaTime * sampling_effect_speed;
+        // Скорость движения механиков
+        ImGui::SliderFloat(
+            "Speed",
+            &animation_speed,
+            0.1f,
+            3.0f
+        );
+
+        // Обновляем время анимации
+        if (animation_enabled && !animation_paused) {
+            animation_time +=
+                ImGui::GetIO().DeltaTime *
+                animation_speed;
         }
 
         ImGui::End();
+    }
+
+    // Генерируем карту теней указанного источника света
+    void renderShadowMap(
+        VkCommandBuffer cmd,
+        ShadowResources& shadow_map,
+        float depth_bias_constant,
+        float depth_bias_slope,
+        bool draw_geometry = true
+    ) {
+
+        // Переводим изображение в состояние записи
+
+        const VkImageMemoryBarrier depth_barrier{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+
+            // При повторной генерации учитываем чтение
+            // карты теней в предыдущем кадре
+            .srcAccessMask = shadow_map.initialized
+                ? VK_ACCESS_SHADER_READ_BIT
+                : 0u,
+
+            .dstAccessMask =
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+
+            // Первый кадр начинается с неопределённого состояния
+            .oldLayout = shadow_map.initialized
+                ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                : VK_IMAGE_LAYOUT_UNDEFINED,
+
+            .newLayout =
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+
+            .image = shadow_map.depth_image,
+
+            .subresourceRange = {
+                .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+
+                .baseMipLevel = 0,
+                .levelCount = 1,
+
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+        };
+
+        vkCmdPipelineBarrier(
+            cmd,
+
+            shadow_map.initialized
+            ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+            : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+
+            0,
+
+            0, nullptr,
+
+            0, nullptr,
+
+            1, &depth_barrier
+        );
+
+        // Описываем изображение глубины
+
+        const VkRenderingAttachmentInfo depth_attachment{
+            .sType =
+                VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+
+            .imageView = shadow_map.depth_image_view,
+
+            .imageLayout =
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+
+            // Очищаем карту теней перед каждой генерацией
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+
+            // Сохраняем результат записи глубины
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+
+            .clearValue = {
+                .depthStencil = {1.0f, 0}
+            },
+        };
+
+        // Описываем динамический рендеринг
+
+        const VkRenderingInfo rendering_info{
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+
+            .renderArea = {
+                .offset = {0, 0},
+
+                .extent = {
+                    shadow_map_size,
+                    shadow_map_size
+                },
+            },
+
+            .layerCount = 1,
+
+            // Цветовые изображения отсутствуют
+            .colorAttachmentCount = 0,
+
+            .pDepthAttachment = &depth_attachment,
+        };
+
+        // Начинаем динамический рендеринг
+        vkCmdBeginRendering(cmd, &rendering_info);
+
+        // Подключаем графический конвейер теней
+
+        vkCmdBindPipeline(
+            cmd,
+            VK_PIPELINE_BIND_POINT_GRAPHICS,
+            shadow_pipeline
+        );
+
+        // Устанавливаем динамические параметры
+
+        const VkViewport viewport{
+            .x = 0.0f,
+            .y = 0.0f,
+
+            .width = float(shadow_map_size),
+            .height = float(shadow_map_size),
+
+            .minDepth = 0.0f,
+            .maxDepth = 1.0f,
+        };
+
+        vkCmdSetViewport(
+            cmd,
+            0,
+            1,
+            &viewport
+        );
+
+        const VkRect2D scissor{
+            .offset = {0, 0},
+
+            .extent = {
+                shadow_map_size,
+                shadow_map_size
+            },
+        };
+
+        vkCmdSetScissor(
+            cmd,
+            0,
+            1,
+            &scissor
+        );
+
+        // Устанавливаем смещение глубины текущего источника
+        vkCmdSetDepthBias(
+            cmd,
+            depth_bias_constant,
+            0.0f,
+            depth_bias_slope
+        );
+        // Подключаем вершинный и индексный буферы
+
+        const VkDeviceSize offset = 0;
+
+        vkCmdBindVertexBuffers(
+            cmd,
+            0,
+            1,
+            &vk_vertex_buffer,
+            &offset
+        );
+
+        vkCmdBindIndexBuffer(
+            cmd,
+            vk_index_buffer,
+            0,
+            VK_INDEX_TYPE_UINT32
+        );
+
+        // Рисуем геометрию всей сцены
+
+        for (
+            uint32_t i = 0;
+            draw_geometry && i < scene_objects.size();
+            ++i
+            ) {
+
+            const SceneObject& object = scene_objects[i];
+
+            // Вместо обычных данных сцены привязываем
+            // Uniform Buffer матрицы проекции теней
+            const VkDescriptorSet descriptor_sets[] = {
+                shadow_map.descriptor_set,
+                vk_model_texture_sets[0],
+            };
+
+            // Смещение данных текущей модели
+            const uint32_t dynamic_offset =
+                static_cast<uint32_t>(
+                    i * vk_buffer_model_uniforms_sizeof
+                    );
+
+            vkCmdBindDescriptorSets(
+                cmd,
+                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                vk_pipeline_layout,
+                0,
+                2,
+                descriptor_sets,
+                1,
+                &dynamic_offset
+            );
+
+            // Записываем глубину текущего объекта
+            vkCmdDrawIndexed(
+                cmd,
+                object.mesh.index_count,
+                1,
+                object.mesh.first_index,
+                0,
+                0
+            );
+        }
+
+        // Завершаем динамический рендеринг
+        vkCmdEndRendering(cmd);
+
+        // Переводим карту теней в состояние чтения
+
+        const VkImageMemoryBarrier sampled_barrier{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+
+            // Ожидаем завершения записи глубины
+            .srcAccessMask =
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+
+            // Разрешаем чтение из фрагментного шейдера
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+
+            .oldLayout =
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+
+            .newLayout =
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+
+            .image = shadow_map.depth_image,
+
+            .subresourceRange = {
+                .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+
+                .baseMipLevel = 0,
+                .levelCount = 1,
+
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+        };
+
+        vkCmdPipelineBarrier(
+            cmd,
+
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+
+            0,
+
+            0, nullptr,
+
+            0, nullptr,
+
+            1, &sampled_barrier
+        );
+
+        // Карта теней успешно записана в команды текущего кадра
+        shadow_map.initialized = true;
     }
 
     void render(const graphics::internal::FrameData& fd) {
@@ -2385,6 +4229,219 @@ namespace application {
         };
 
         vkBeginCommandBuffer(fd.command_buffer, &beginInfo);
+
+
+
+        // Переводим градусы в радианы
+        const float degToRad = 3.14159265f / 180.0f;
+
+        // Обновляем положение и материалы объектов сцены
+        updateSceneObjects();
+
+        // Переводим углы поворота камеры из градусов в радианы
+        float camera_angle_x = camera_rotation[0] * degToRad;
+        float camera_angle_y = camera_rotation[1] * degToRad;
+        float camera_angle_z = camera_rotation[2] * degToRad;
+
+        // Матрица вида — обратное преобразование камеры:
+        // сначала обратное перемещение, затем обратные повороты
+        Mat4 view = multiply(
+            rotationZ(-camera_angle_z),
+            multiply(
+                rotationY(-camera_angle_y),
+                multiply(
+                    rotationX(-camera_angle_x),
+                    translation(
+                        -camera_position[0],
+                        -camera_position[1],
+                        -camera_position[2]
+                    )
+                )
+            )
+        );
+
+        // Соотношение сторон окна
+        float aspect =
+            float(context.swapchain_extent.width) /
+            float(context.swapchain_extent.height);
+
+        // Выбираем матрицу проекции
+        Mat4 projection = use_perspective
+            ? perspective(aspect, camera_fov)
+            : orthographic(aspect);
+
+        // Матрица View-Projection общая для всех объектов сцены
+        Mat4 view_projection = multiply(projection, view);
+
+        // Формируем матрицу проекции относительно солнца
+        const Mat4 shadow_matrix = calculateShadowMatrix();
+
+        // Проверяем наличие корректного прожекторного источника
+        bool spot_shadow_valid = false;
+
+        // Формируем матрицу проекции прожектора
+        const Mat4 spot_shadow_matrix =
+            calculateSpotShadowMatrix(spot_shadow_valid);
+
+        // Заполняем Uniform Buffer генерации теней
+        ShadowUniforms shadow_ubo{};
+
+        std::memcpy(
+            shadow_ubo.shadow_projection,
+            shadow_matrix.data,
+            sizeof(shadow_matrix.data)
+        );
+
+        // Записываем матрицу в доступную CPU память
+        std::memcpy(
+            shadow.uniform_buffer_memory,
+            &shadow_ubo,
+            sizeof(shadow_ubo)
+        );
+
+        // Делаем данные доступными GPU
+        vmaFlushAllocation(
+            context.allocator,
+            shadow.uniform_buffer_allocation,
+            0,
+            sizeof(shadow_ubo)
+        );
+
+        // Заполняем Uniform Buffer карты теней прожектора
+        ShadowUniforms spot_shadow_ubo{};
+
+        std::memcpy(
+            spot_shadow_ubo.shadow_projection,
+            spot_shadow_matrix.data,
+            sizeof(spot_shadow_matrix.data)
+        );
+
+        // Записываем матрицу в буфер прожектора
+        std::memcpy(
+            spot_shadow.uniform_buffer_memory,
+            &spot_shadow_ubo,
+            sizeof(spot_shadow_ubo)
+        );
+
+        // Делаем данные доступными GPU
+        vmaFlushAllocation(
+            context.allocator,
+            spot_shadow.uniform_buffer_allocation,
+            0,
+            sizeof(spot_shadow_ubo)
+        );
+
+        // Заполняем общие данные сцены
+        SceneUniforms scene_ubo{};
+
+        std::memcpy(
+            scene_ubo.view_projection,
+            view_projection.data,
+            sizeof(view_projection.data)
+        );
+
+        // Передаём матрицу проекции теней основным шейдерам
+        std::memcpy(
+            scene_ubo.shadow_projection,
+            shadow_matrix.data,
+            sizeof(shadow_matrix.data)
+        );
+
+        // Передаём матрицу проекции прожекторных теней
+        std::memcpy(
+            scene_ubo.spot_shadow_projection,
+            spot_shadow_matrix.data,
+            sizeof(spot_shadow_matrix.data)
+        );
+
+        // Передаём положение камеры
+        std::memcpy(
+            scene_ubo.camera_position,
+            camera_position,
+            sizeof(camera_position)
+        );
+
+        // Передаём направление направленного источника
+        std::memcpy(
+            scene_ubo.directional_light_direction,
+            light_direction,
+            sizeof(light_direction)
+        );
+
+        // Цвет источника умножаем на его интенсивность
+        for (int i = 0; i < 3; ++i) {
+            scene_ubo.directional_light_color[i] =
+                light_color[i] * light_intensity;
+        }
+
+        // Передаём фоновое освещение
+        std::memcpy(
+            scene_ubo.ambient_light,
+            ambient_color,
+            sizeof(ambient_color)
+        );
+
+        // Передаём количество активных точечных источников
+        scene_ubo.point_light_count =
+            static_cast<uint32_t>(point_lights.size());
+
+        // Передаём количество активных прожекторов
+        scene_ubo.spot_light_count =
+            static_cast<uint32_t>(spot_lights.size());
+
+        // Получаем доступ к памяти буфера сцены
+        VmaAllocationInfo scene_allocation{};
+
+        vmaGetAllocationInfo(
+            context.allocator,
+            vk_scene_uniform_buffer_allocation,
+            &scene_allocation
+        );
+
+        // Копируем параметры сцены в Uniform Buffer
+        std::memcpy(
+            scene_allocation.pMappedData,
+            &scene_ubo,
+            sizeof(scene_ubo)
+        );
+
+        // Делаем изменения видимыми для GPU
+        vmaFlushAllocation(
+            context.allocator,
+            vk_scene_uniform_buffer_allocation,
+            0,
+            sizeof(scene_ubo)
+        );
+
+        // Получаем доступ к памяти буфера модели
+        VmaAllocationInfo model_allocation{};
+
+        vmaGetAllocationInfo(
+            context.allocator,
+            vk_buffer_model_uniforms_allocation,
+            &model_allocation
+        );
+
+        // Получаем адрес памяти динамического UBO
+        vk_buffer_model_uniforms_memory =
+            static_cast<uint8_t*>(model_allocation.pMappedData);
+
+        // Генерируем карту теней направленного света
+        renderShadowMap(
+            fd.command_buffer,
+            shadow,
+            shadow_depth_bias_constant,
+            shadow_depth_bias_slope
+        );
+
+        // Генерируем карту теней прожекторного света
+        renderShadowMap(
+            fd.command_buffer,
+            spot_shadow,
+            spot_shadow_depth_bias_constant,
+            spot_shadow_depth_bias_slope,
+            spot_shadow_valid
+        );
 
         // Задаём цвет фона и глубину
         VkClearValue clearValues[2]{};
@@ -2461,221 +4518,56 @@ namespace application {
             VK_INDEX_TYPE_UINT32
         );
 
-        // Переводим градусы в радианы
-        const float degToRad = 3.14159265f / 180.0f;
+        // Заполняем динамический UBO всех объектов сцены
+        for (uint32_t i = 0; i < scene_objects.size(); ++i) {
 
-        float angleX = object_rotation[0] * degToRad;
-        float angleY = object_rotation[1] * degToRad;
-        float angleZ = object_rotation[2] * degToRad;
+            const SceneObject& object = scene_objects[i];
 
-        // Автоматический поворот во время анимации
-        float spin_y = animation_enabled ? animation_time : 0.0f;
-        float sway_z = animation_enabled
-            ? 0.3f * std::sin(animation_time)
-            : 0.0f;
+            ModelUniform uniforms{};
 
-        // Смещение по траектории
-        float path_x = 0.0f;
-        float path_y = 0.0f;
-        float path_z = 0.0f;
-
-        if (animation_enabled) {
-            float t = animation_time;
-
-            path_x = path_radius_x * std::sin(t);
-
-            path_y = path_radius_y *
-                std::sin(path_frequency_y * t);
-
-            path_z = path_height *
-                std::sin(path_frequency_z * t);
-        }
-
-
-        // Общие вращения и масштаб для трёх моделей
-        const Mat4 model_rotation_scale = multiply(
-            rotationZ(angleZ + sway_z),
-            multiply(
-                rotationY(angleY + spin_y),
-                multiply(
-                    rotationX(angleX),
-                    scaling(object_scale * 0.65f)
-                )
-            )
-        );
-
-        // Переводим углы поворота камеры из градусов в радианы
-        float camera_angle_x = camera_rotation[0] * degToRad;
-        float camera_angle_y = camera_rotation[1] * degToRad;
-        float camera_angle_z = camera_rotation[2] * degToRad;
-
-        // Матрица вида — обратное преобразование камеры:
-        // сначала обратное перемещение, затем обратные повороты
-        Mat4 view = multiply(
-            rotationZ(-camera_angle_z),
-            multiply(
-                rotationY(-camera_angle_y),
-                multiply(
-                    rotationX(-camera_angle_x),
-                    translation(
-                        -camera_position[0],
-                        -camera_position[1],
-                        -camera_position[2]
-                    )
-                )
-            )
-        );
-
-        // Соотношение сторон окна
-        float aspect =
-            float(context.swapchain_extent.width) /
-            float(context.swapchain_extent.height);
-
-        // Выбираем матрицу проекции
-        Mat4 projection = use_perspective
-            ? perspective(aspect, camera_fov)
-            : orthographic(aspect);
-
-        // Матрица View-Projection общая для всех объектов сцены
-        Mat4 view_projection = multiply(projection, view);
-
-        // Заполняем общие данные сцены
-        SceneUniforms scene_ubo{};
-
-        std::memcpy(
-            scene_ubo.view_projection,
-            view_projection.data,
-            sizeof(view_projection.data)
-        );
-
-        // Передаём положение камеры
-        std::memcpy(
-            scene_ubo.camera_position,
-            camera_position,
-            sizeof(camera_position)
-        );
-
-        // Передаём направление направленного источника
-        std::memcpy(
-            scene_ubo.directional_light_direction,
-            light_direction,
-            sizeof(light_direction)
-        );
-
-        // Цвет источника умножаем на его интенсивность
-        for (int i = 0; i < 3; ++i) {
-            scene_ubo.directional_light_color[i] =
-                light_color[i] * light_intensity;
-        }
-
-        // Передаём фоновое освещение
-        std::memcpy(
-            scene_ubo.ambient_light,
-            ambient_color,
-            sizeof(ambient_color)
-        );
-
-        // Передаём количество активных точечных источников
-        scene_ubo.point_light_count =
-            static_cast<uint32_t>(point_lights.size());
-
-        // Передаём количество активных прожекторов
-        scene_ubo.spot_light_count =
-            static_cast<uint32_t>(spot_lights.size());
-
-        // Получаем доступ к памяти буфера сцены
-        VmaAllocationInfo scene_allocation{};
-
-        vmaGetAllocationInfo(
-            context.allocator,
-            vk_scene_uniform_buffer_allocation,
-            &scene_allocation
-        );
-
-        // Копируем параметры сцены в Uniform Buffer
-        std::memcpy(
-            scene_allocation.pMappedData,
-            &scene_ubo,
-            sizeof(scene_ubo)
-        );
-
-        // Делаем изменения видимыми для GPU
-        vmaFlushAllocation(
-            context.allocator,
-            vk_scene_uniform_buffer_allocation,
-            0,
-            sizeof(scene_ubo)
-        );
-
-        // Получаем доступ к памяти буфера модели
-        VmaAllocationInfo model_allocation{};
-
-        vmaGetAllocationInfo(
-            context.allocator,
-            vk_buffer_model_uniforms_allocation,
-            &model_allocation
-        );
-
-        // Получаем адрес памяти динамического UBO
-        vk_buffer_model_uniforms_memory =
-            static_cast<uint8_t*>(model_allocation.pMappedData);
-
-        // Заполняем массив структур свойств моделей
-        for (uint32_t model_index = 0;
-            model_index < MODEL_COUNT;
-            ++model_index) {
-
-            // Располагаем три модели слева, по центру и справа
-            const float model_shift_x =
-                (static_cast<float>(model_index) - 1.0f) * 1.9f;
-
-            // Строим собственную матрицу преобразования модели
-            const Mat4 model = multiply(
-                translation(
-                    object_position[0] + path_x + model_shift_x,
-                    object_position[1] + path_y,
-                    object_position[2] + path_z
-                ),
-                model_rotation_scale
+            // Матрица преобразования объекта
+            std::memcpy(
+                uniforms.model,
+                object.model.data,
+                sizeof(uniforms.model)
             );
 
-            // Получаем указатель на данные текущей модели в общем Uniform Buffer
-            ModelUniform* uniforms = reinterpret_cast<ModelUniform*>(
-                vk_buffer_model_uniforms_memory +
-                model_index * vk_buffer_model_uniforms_sizeof
-                );
-
-            // Записываем матрицу модели
+            // Основной цвет материала
             std::memcpy(
-                uniforms->model,
-                model.data,
-                sizeof(model.data)
+                uniforms.albedo,
+                object.color.data(),
+                sizeof(uniforms.albedo)
             );
 
-            // Записываем основной цвет материала
+            // Параметры зеркального отражения
             std::memcpy(
-                uniforms->albedo,
-                object_color,
-                sizeof(object_color)
-            );
-
-            // Записываем цвет зеркального блика
-            std::memcpy(
-                uniforms->specular,
+                uniforms.specular,
                 material_specular,
-                sizeof(material_specular)
+                sizeof(uniforms.specular)
             );
 
-            // Записываем коэффициент блеска
-            uniforms->alpha = material_alpha;
+            uniforms.alpha = material_alpha;
+
+            // Определяем необходимость текстурирования
+            uniforms.use_texture =
+                object.use_texture ? 1u : 0u;
+
+            // Записываем данные с индивидуальным смещением
+            std::memcpy(
+                vk_buffer_model_uniforms_memory +
+                i * vk_buffer_model_uniforms_sizeof,
+                &uniforms,
+                sizeof(uniforms)
+            );
         }
 
-        // Делаем данные всех моделей доступными GPU
+        // Делаем данные всех объектов доступными GPU
         vmaFlushAllocation(
             context.allocator,
             vk_buffer_model_uniforms_allocation,
             0,
-            vk_buffer_model_uniforms_sizeof * MODEL_COUNT
+            vk_buffer_model_uniforms_sizeof *
+            scene_objects.size()
         );
 
         // Подготавливаем массив точечных источников для GPU
@@ -2769,63 +4661,55 @@ namespace application {
             VK_WHOLE_SIZE
         );
 
-        // Рисуем все модели, используя один динамический UBO
-        for (uint32_t model_index = 0;
-            model_index < MODEL_COUNT;
-            ++model_index) {
+        // Рисуем все объекты сцены
+        for (uint32_t i = 0; i < scene_objects.size(); ++i) {
 
-            // Выбираем набор дескрипторов материала текущей модели
+            const SceneObject& object = scene_objects[i];
+
+            // Выбираем набор дескрипторов материала
             const VkDescriptorSet descriptor_sets[] = {
                 vk_scene_descriptor_set,
-                vk_model_texture_sets[selected_textures[model_index]],
+                vk_model_texture_sets[
+                    object.use_texture ? selected_team : 0
+                ],
             };
 
-            // Вычисляем динамическое смещение в байтах
+            // Вычисляем смещение данных текущей модели
             const uint32_t dynamic_offset =
                 static_cast<uint32_t>(
-                    model_index * vk_buffer_model_uniforms_sizeof
+                    i * vk_buffer_model_uniforms_sizeof
                     );
 
-            // Привязываем дескрипторы при отрисовки с собственным смещением модели
+            // Привязываем наборы дескрипторов
             vkCmdBindDescriptorSets(
                 fd.command_buffer,
                 VK_PIPELINE_BIND_POINT_GRAPHICS,
                 vk_pipeline_layout,
-                0, // Начинаем привязку с набора set = 0
-                2, // Привязываем два набора: сцены и модели
-                descriptor_sets,
-				/* dynamicOffsetCount */ 1, // Передаём одно динамическое смещение
-				/* pDynamicOffsets */ &dynamic_offset // Адрес переменной со смещением в байтах
-            );
-
-            // Включаем эффект только для центральной модели
-            const PushConstants sampling_constants{
-                .shader_flag = sampling_effect_enabled && model_index == 1,
-                .time = sampling_effect_time,
-            };
-
-            // Передаём параметры текстурного эффекта в шейдер
-            vkCmdPushConstants(
-                fd.command_buffer,
-                vk_pipeline_layout,
-                VK_SHADER_STAGE_FRAGMENT_BIT,
                 0,
-                sizeof(PushConstants),
-                &sampling_constants // адрес структуры с нашими флагом и временем
+                2,
+                descriptor_sets,
+                1,
+                &dynamic_offset
             );
 
-            // Рисуем текущий усечённый тетраэдр
+            // Рисуем геометрию текущего объекта
             vkCmdDrawIndexed(
                 fd.command_buffer,
-                static_cast<uint32_t>(expanded_indices.size()),
+                object.mesh.index_count,
                 1,
-                0,
+                object.mesh.first_index,
                 0,
                 0
             );
         }
 
-        // Завершаем проход отрисовки
+        // Рисуем интерфейс ImGui поверх трёхмерной сцены
+        ImGui_ImplVulkan_RenderDrawData(
+            ImGui::GetDrawData(),
+            fd.command_buffer
+        );
+
+        // Завершаем общий проход отрисовки
         vkCmdEndRenderPass(fd.command_buffer);
 
         // Завершаем запись команд

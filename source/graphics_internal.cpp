@@ -9,6 +9,8 @@
 
 #include <VkBootstrap.h>
 
+#include <fstream>
+
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable: 4100 4189 4324)
@@ -77,22 +79,26 @@ VkFormat selectDepthFormat(VkPhysicalDevice physical_device) {
 }
 
 bool initializeImGUI() {
+	// Пул дескрипторов для ресурсов ImGui
 	const VkDescriptorPoolSize descriptor_pool_sizes[] = {
 		{
 			.type = VK_DESCRIPTOR_TYPE_SAMPLER,
-			.descriptorCount = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLER_POOL_SIZE,
+			.descriptorCount = 32,
 		},
 		{
 			.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-			.descriptorCount = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE,
+			.descriptorCount = 128,
 		},
 	};
 
+	// Создаём пул с запасом для динамического
+	// обновления текстур интерфейса
 	const VkDescriptorPoolCreateInfo descriptor_pool = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
 		.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-		.maxSets = uint32_t(vk_swapchain_images.size()),
-		.poolSizeCount = sizeof(descriptor_pool_sizes) / sizeof(descriptor_pool_sizes[0]),
+		.maxSets = 160,
+		.poolSizeCount = sizeof(descriptor_pool_sizes) /
+						 sizeof(descriptor_pool_sizes[0]),
 		.pPoolSizes = descriptor_pool_sizes,
 	};
 
@@ -210,9 +216,23 @@ bool initializeImGUI() {
 		.MinImageCount = swapchain_images_count,
 		.ImageCount = swapchain_images_count,
 		.PipelineInfoMain = {
-			.RenderPass = vk_imgui_render_pass,
+			.RenderPass = context.render_pass,
 		},
 	};
+
+	// Записываем ошибки Vulkan-бэкенда ImGui в файл
+	init.CheckVkResultFn = [](VkResult result) {
+		if (result != VK_SUCCESS) {
+			std::ofstream log(
+				"imgui_errors.log",
+				std::ios::app
+			);
+
+			log << "ImGui Vulkan error: "
+				<< static_cast<int>(result)
+				<< '\n';
+		}
+		};
 
 	return ImGui_ImplVulkan_Init(&init);
 }
@@ -389,7 +409,7 @@ Context context;
 bool initialize(GLFWwindow* const window) {
 	vkb::InstanceBuilder ib;
 
-	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 1, 0))
+	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 3, 0))
 				 .request_validation_layers()
 				 .build();
 
@@ -406,9 +426,15 @@ bool initialize(GLFWwindow* const window) {
 
 	vkb::PhysicalDeviceSelector pds(vkb_instance, vk_surface);
 
-	auto pds_result = pds.prefer_gpu_device_type(vkb::PreferredDeviceType::discrete)
-						 .require_present()
-						 .select();
+	VkPhysicalDeviceVulkan13Features vk13_features = {
+	.dynamicRendering = VK_TRUE,
+	};
+
+	auto pds_result = pds
+		.prefer_gpu_device_type(vkb::PreferredDeviceType::discrete)
+		.set_required_features_13(vk13_features)
+		.require_present()
+		.select();
 	if (!pds_result) {
 		std::cerr << pds_result.error().message() << '\n';
 		return false;
@@ -528,8 +554,10 @@ bool initialize(GLFWwindow* const window) {
 		return false;
 	}
 
+	// Изображения основного прохода отрисовки
 	const VkAttachmentDescription render_pass_attachments[] = {
 		{
+			// Цветовое изображение Swapchain
 			.format = context.swapchain_format,
 			.samples = VK_SAMPLE_COUNT_1_BIT,
 			.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
@@ -537,9 +565,10 @@ bool initialize(GLFWwindow* const window) {
 			.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
 			.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
 			.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-			.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
 		},
 		{
+			// Изображение глубины
 			.format = vk_depth_buffer_format,
 			.samples = VK_SAMPLE_COUNT_1_BIT,
 			.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
@@ -547,7 +576,8 @@ bool initialize(GLFWwindow* const window) {
 			.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
 			.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
 			.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-			.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+			.finalLayout =
+				VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
 		},
 	};
 
@@ -568,12 +598,45 @@ bool initialize(GLFWwindow* const window) {
 		.pDepthStencilAttachment = &render_pass_depth_attachment,
 	};
 
+	// Синхронизация получения изображения
+	// и начала основного прохода отрисовки
+	const VkSubpassDependency render_pass_dependency = {
+		.srcSubpass = VK_SUBPASS_EXTERNAL,
+		.dstSubpass = 0,
+
+		.srcStageMask =
+			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+
+		.dstStageMask =
+			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+			VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+			VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+
+		.srcAccessMask = 0,
+
+		.dstAccessMask =
+			VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+			VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+			VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+
+		.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+	};
+
+	// Описываем основной проход отрисовки
 	const VkRenderPassCreateInfo render_pass = {
 		.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-		.attachmentCount = sizeof(render_pass_attachments) / sizeof(render_pass_attachments[0]),
+
+		.attachmentCount =
+			sizeof(render_pass_attachments) /
+			sizeof(render_pass_attachments[0]),
+
 		.pAttachments = render_pass_attachments,
+
 		.subpassCount = 1,
 		.pSubpasses = &render_pass_subpass,
+
+		.dependencyCount = 1,
+		.pDependencies = &render_pass_dependency,
 	};
 
 	if (vkCreateRenderPass(context.device, &render_pass, nullptr, &context.render_pass) != VK_SUCCESS) {
@@ -751,43 +814,75 @@ retry_acquire:
 }
 
 void submitAndPresent() {
-	drawImGUI();
 
-	const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-	const VkCommandBuffer command_buffers[] = {
-		vk_command_buffer,
-		vk_imgui_command_buffer,
-	};
+	// Ожидаем доступности изображения Swapchain
+	const VkPipelineStageFlags stage =
+		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 
+	// Параметры отправки команд на GPU
 	const VkSubmitInfo submit = {
 		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+
 		.waitSemaphoreCount = 1,
 		.pWaitSemaphores = &vk_semaphore_image_available,
 		.pWaitDstStageMask = &stage,
-		.commandBufferCount = sizeof(command_buffers) / sizeof(command_buffers[0]),
-		.pCommandBuffers = command_buffers,
+
+		// Сцена и ImGui находятся в одном командном буфере
+		.commandBufferCount = 1,
+		.pCommandBuffers = &vk_command_buffer,
+
 		.signalSemaphoreCount = 1,
-		.pSignalSemaphores = &vk_semaphores_image_finished[vk_swapchain_current_image],
+		.pSignalSemaphores =
+			&vk_semaphores_image_finished[
+				vk_swapchain_current_image
+			],
 	};
 
-	vkQueueSubmit(context.graphics_queue, 1, &submit, vk_fence_frame_in_flight);
+	// Отправляем команды в графическую очередь
+	vkQueueSubmit(
+		context.graphics_queue,
+		1,
+		&submit,
+		vk_fence_frame_in_flight
+	);
 
+	// Параметры вывода изображения на экран
 	const VkPresentInfoKHR present = {
 		.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+
 		.waitSemaphoreCount = 1,
-		.pWaitSemaphores = &vk_semaphores_image_finished[vk_swapchain_current_image],
+		.pWaitSemaphores =
+			&vk_semaphores_image_finished[
+				vk_swapchain_current_image
+			],
+
 		.swapchainCount = 1,
 		.pSwapchains = &vk_swapchain,
 		.pImageIndices = &vk_swapchain_current_image,
 	};
 
-	VkResult result = vkQueuePresentKHR(context.graphics_queue, &present);
+	// Выводим готовый кадр
+	VkResult result = vkQueuePresentKHR(
+		context.graphics_queue,
+		&present
+	);
+
+	// При необходимости пересоздаём Swapchain
 	if (result == VK_ERROR_OUT_OF_DATE_KHR ||
-	    result == VK_SUBOPTIMAL_KHR ||
-	    vk_swapchain_resize_require) {
-		rebuildSwapchain(vk_swapchain_resize_width, vk_swapchain_resize_height);
-	} else {
-		std::cerr << "Failed to present Vulkan swapchain image\n";
+		result == VK_SUBOPTIMAL_KHR ||
+		vk_swapchain_resize_require) {
+
+		rebuildSwapchain(
+			vk_swapchain_resize_width,
+			vk_swapchain_resize_height
+		);
+
+	}
+	else if (result != VK_SUCCESS) {
+
+		std::cerr
+			<< "Failed to present Vulkan swapchain image: "
+			<< result << '\n';
 	}
 }
 

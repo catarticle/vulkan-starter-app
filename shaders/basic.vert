@@ -16,9 +16,23 @@ layout(location = 1) out vec3 fragWorldNormal;
 // Текстурные координаты для фрагментного шейдера
 layout(location = 2) out vec2 fragUV;
 
-// Общие данные сцены (набор 0)
-layout(std140, set = 0, binding = 0) uniform SceneUniforms {
+// Положение вершины относительно солнца
+layout(location = 3) out vec4 out_shadow_position;
+
+// Положение вершины относительно прожектора
+layout(location = 4) out vec4 out_spot_shadow_position;
+
+// Общие данные сцены
+layout(std140, set = 0, binding = 0)
+uniform SceneUniforms {
     mat4 view_projection;
+
+    // Матрица проекции солнца
+    mat4 shadow_projection;
+
+    // Матрица проекции прожектора
+    mat4 spot_shadow_projection;
+
     vec3 camera_position;
     vec3 directional_light_direction;
     vec3 directional_light_color;
@@ -28,9 +42,11 @@ layout(std140, set = 0, binding = 0) uniform SceneUniforms {
 } scene_uniforms;
 
 // Данные модели (набор 1)
-layout(std140, set = 1, binding = 0) uniform ModelUniform {
+layout(std140, set = 1, binding = 0)
+uniform ModelUniform {
     mat4 model;
     vec3 albedo;
+    uint use_texture;
     vec3 specular;
     float alpha;
 } model_uniforms;
@@ -40,17 +56,29 @@ void main() {
     vec4 worldPosition =
         model_uniforms.model * vec4(inPosition, 1.0);
 
-    // Преобразуем мировую позицию в координаты отсечения
+    // Проецируем вершину относительно основной камеры
     gl_Position =
         scene_uniforms.view_projection * worldPosition;
 
     // Передаём мировую позицию во фрагментный шейдер
     fragWorldPosition = worldPosition.xyz;
 
-    // Преобразуем нормаль в мировые координаты
+    // Корректно преобразуем нормаль при неравномерном масштабировании
     fragWorldNormal =
-        mat3(model_uniforms.model) * inNormal;
+        transpose(inverse(
+            mat3(model_uniforms.model)
+        )) * inNormal;
 
     // Передаём UV во фрагментный шейдер
     fragUV = inUV;
+
+    // Проецируем вершину относительно солнца
+    out_shadow_position =
+        scene_uniforms.shadow_projection *
+        worldPosition;
+
+    // Проецируем вершину относительно прожектора
+    out_spot_shadow_position =
+        scene_uniforms.spot_shadow_projection *
+        worldPosition;
 }
