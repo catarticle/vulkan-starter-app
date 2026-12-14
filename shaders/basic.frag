@@ -75,7 +75,7 @@ layout(std430, set = 0, binding = 2) readonly buffer SpotLights {
     SpotLight spot_lights[];
 };
 
-// Вычисляем видимость источника света по карте теней
+// Вычисляем видимость источника света по карте теней.
 float calculateShadow(
     sampler2DShadow depth_texture,
     vec4 shadow_clip_position
@@ -112,10 +112,7 @@ float calculateShadow(
 
     // Сравниваем глубину фрагмента
     // с глубиной в переданной карте теней
-    return texture(
-        depth_texture,
-        shadow_position
-    );
+    return texture(depth_texture, shadow_position);
 }
 
 void main() {
@@ -177,13 +174,13 @@ void main() {
     vec3 specular =
         model_uniforms.specular * specularFactor;
 
-    // Определяем видимость направленного света
+    // Определяем видимость направленного света.
     float shadow = calculateShadow(
         shadow_texture,
         in_shadow_position
     );
 
-    // Учитываем затенение при вычислении направленного света
+    // Учитываем затенение при вычислении направленного света.
     vec3 directionalLight =
         scene_uniforms.directional_light_color *
         (diffuse + specular) *
@@ -335,7 +332,7 @@ void main() {
         // По умолчанию прожектор не затенён
         float spotShadow = 1.0;
 
-        // Первый прожектор поддерживает генерацию карты теней
+        // Первый прожектор поддерживает генерацию карты теней (остальные нет)
         if (i == 0u) {
 
             spotShadow = calculateShadow(

@@ -409,7 +409,7 @@ Context context;
 bool initialize(GLFWwindow* const window) {
 	vkb::InstanceBuilder ib;
 
-	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 3, 0))
+	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 3, 0)) // Повышаем версию Vulkan до 1.3, чтобы исполользовать динамическое рендеринг
 				 .request_validation_layers()
 				 .build();
 
@@ -427,7 +427,7 @@ bool initialize(GLFWwindow* const window) {
 	vkb::PhysicalDeviceSelector pds(vkb_instance, vk_surface);
 
 	VkPhysicalDeviceVulkan13Features vk13_features = {
-	.dynamicRendering = VK_TRUE,
+	.dynamicRendering = VK_TRUE, // Включаем динамическое рендеринг, чтобы не создавать RenderPass и Framebuffer для каждого объекта
 	};
 
 	auto pds_result = pds

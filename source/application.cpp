@@ -448,7 +448,7 @@ namespace application {
     // Разрешение карты теней
     constexpr uint32_t shadow_map_size = 4096;
 
-    // Ресурсы для генерации карты теней
+    // Ресурсы для генерации карты теней.
     struct ShadowResources {
 
         // Формат изображения глубины
@@ -526,13 +526,13 @@ namespace application {
     // Общие данные сцены (descriptor set = 0)
     struct alignas(16) SceneUniforms {
 
-        // Матрица проекции относительно камеры
+        // Матрица проекции относительно камеры.
         float view_projection[16];
 
-        // Матрица проекции относительно источника света
+        // Матрица проекции относительно источника света.
         float shadow_projection[16];
 
-        // Матрица проекции относительно прожектора
+        // Матрица проекции относительно прожектора.
         float spot_shadow_projection[16];
 
         // Положение камеры в мировых координатах
@@ -1055,14 +1055,14 @@ namespace application {
             direction = { 0.0f, -1.0f, 0.0f };
         }
 
-        // Центр области теней следует за камерой
+        // Центр области теней следует за камерой.
         const Vec3 target = {
             camera_position[0],
             camera_position[1],
             camera_position[2]
         };
 
-        // Удаляем виртуальную камеру в сторону солнца
+        // Удаляем виртуальную камеру в сторону солнца.
         constexpr float light_distance = 40.0f;
 
         const Vec3 light_position = {
@@ -1071,15 +1071,15 @@ namespace application {
             target[2] - direction[2] * light_distance
         };
 
-        // Матрица вида со стороны источника света
+        // Матрица вида со стороны источника света.
         const Mat4 light_view =
             lookAt(light_position, target);
 
-        // Ортографическая проекция источника света
+        // Ортографическая проекция источника света.
         const Mat4 light_projection =
             shadowOrthographic(shadow_ortho_size);
 
-        // Формируем итоговую матрицу проекции теней
+        // Формируем итоговую матрицу проекции теней.
         return multiply(light_projection, light_view);
     }
 
@@ -1133,8 +1133,6 @@ namespace application {
         const float fov = spot.outer_angle * 2.0f;
 
         // Используем перспективную проекцию
-        // Соотношение сторон равно единице,
-        // поскольку карта теней квадратная
         const Mat4 light_projection =
             perspective(1.0f, fov);
 
@@ -1144,7 +1142,7 @@ namespace application {
         return multiply(light_projection, light_view);
     }
 
-    // Данные отдельного объекта сцены
+	// Данные отдельного объекта сцены (хранение объектов)
     struct SceneObject {
         MeshRange mesh;
         Mat4 model;
@@ -1174,12 +1172,13 @@ namespace application {
         float sx, float sy, float sz,
         std::array<float, 3> color,
         bool textured = false
-    ) {
+    ) { // Рассчитываем матрицу модели
         const Mat4 model = multiply(
             translation(x, y, z),
             scaling(sx, sy, sz)
         );
 
+        // Добавляем объект в массив
         scene_objects.push_back({
             mesh,
             model,
@@ -1474,7 +1473,7 @@ namespace application {
 
         auto& context = graphics::internal::context;
 
-        // Выбор формата изображения глубины
+        // Выбор формата изображения глубины.
 
         const VkFormat candidates[] = {
             VK_FORMAT_D32_SFLOAT,
@@ -1492,7 +1491,7 @@ namespace application {
                 .pNext = &properties3,
             };
 
-            // Получаем поддерживаемые возможности формата
+            // Получаем поддерживаемые возможности формата.
             vkGetPhysicalDeviceFormatProperties2(
                 context.physical_device,
                 format,
@@ -1500,7 +1499,7 @@ namespace application {
             );
 
             // Формат должен поддерживать запись глубины,
-            // сэмплирование и сравнение глубины
+            // сэмплирование и сравнение глубины.
             const VkFormatFeatureFlags2 required_features =
                 VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT |
                 VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
@@ -1538,11 +1537,11 @@ namespace application {
             .mipLevels = 1,
             .arrayLayers = 1,
 
-            .samples = VK_SAMPLE_COUNT_1_BIT,
+			.samples = VK_SAMPLE_COUNT_1_BIT, // Нет мультисэмплирования
 
             .tiling = VK_IMAGE_TILING_OPTIMAL,
 
-            // Запись глубины и последующее чтение из шейдера
+            // Запись глубины и последующее чтение из шейдера.
             .usage =
                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
                 VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -1570,7 +1569,7 @@ namespace application {
             return false;
         }
 
-        // Создание представления изображения
+        // Создание представления изображения.
 
         const VkImageViewCreateInfo shadow_depth_view_info{
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -1582,7 +1581,7 @@ namespace application {
             .format = shadow_map.depth_image_format,
 
             .subresourceRange = {
-                // Используем только компонент глубины
+                // Используем только компонент глубины.
                 .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
 
                 .baseMipLevel = 0,
@@ -1604,7 +1603,7 @@ namespace application {
             return false;
         }
 
-        // Создание специального сэмплера
+        // Создание специального сэмплера для текстуры глубины
 
         const VkSamplerCreateInfo shadow_sampler_info{
             .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -1619,13 +1618,14 @@ namespace application {
             .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
             .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
 
-            // Включаем сравнение глубины
+            // Включаем автоматическое сравнение глубины
             .compareEnable = VK_TRUE,
 
             // Сравниваем глубину точки с глубиной в текстуре
             .compareOp = VK_COMPARE_OP_LESS,
 
-            // Глубина за пределами текстуры равна единице
+            // Глубина за пределами текстуры равна единице (а белый, потому что белому цвету соответствует максимальная глубина — 1.0)
+            // Мы условно считаем, что за пределами карты теней нет препятствий
             .borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
         };
 
@@ -1940,7 +1940,7 @@ namespace application {
             return false;
         }
 
-        // Шейдерные стадии
+        // Описываем шейдерную стадию
 
         const VkPipelineShaderStageCreateInfo stage_infos[] = {
             {
@@ -1957,7 +1957,7 @@ namespace application {
 
         // Входные данные вершин
 
-        // Используем только координаты вершины
+        // Используем только координаты вершины (нормали и текстурные координаты не нужны)
         const VkVertexInputAttributeDescription attributes[] = {
             {
                 .location = 0,
@@ -2012,9 +2012,9 @@ namespace application {
 
             .polygonMode = VK_POLYGON_MODE_FILL,
 
-            .cullMode = VK_CULL_MODE_NONE,
+            .cullMode = VK_CULL_MODE_BACK_BIT,
 
-            .frontFace = VK_FRONT_FACE_CLOCKWISE,
+            .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
 
             // Включаем смещение при записи глубины
             .depthBiasEnable = VK_TRUE,
@@ -2022,7 +2022,7 @@ namespace application {
             .lineWidth = 1.0f,
         };
 
-        // Мультисэмплинг
+        // Мультисэмплирование
 
         const VkPipelineMultisampleStateCreateInfo sample_info{
             .sType =
@@ -2059,12 +2059,12 @@ namespace application {
             .pAttachments = nullptr,
         };
 
-        // Динамические параметры конвейера
+        // Динамические параметры конвейера.
 
         const VkDynamicState dyn_states[] = {
-            VK_DYNAMIC_STATE_VIEWPORT,
+            VK_DYNAMIC_STATE_VIEWPORT, // Область преобразования координат в изображение
 
-            VK_DYNAMIC_STATE_SCISSOR,
+            VK_DYNAMIC_STATE_SCISSOR, // Прямоугольная область, за пределами которой фрагменты отбрасываются
 
             // Позволяем изменять смещение глубины при отрисовке
             VK_DYNAMIC_STATE_DEPTH_BIAS,
@@ -2080,7 +2080,7 @@ namespace application {
             .pDynamicStates = dyn_states,
         };
 
-        // Форматы изображений Dynamic Rendering
+        // Форматы изображений Dynamic Rendering.
 
         const VkPipelineRenderingCreateInfo format_info{
             .sType =
@@ -2093,7 +2093,7 @@ namespace application {
             .depthAttachmentFormat = shadow.depth_image_format,
         };
 
-        // Создание графического конвейера
+        // Создание графического конвейера(объединяем все описанные настройки в одну структуру
 
         const VkGraphicsPipelineCreateInfo info{
             .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -3015,7 +3015,7 @@ namespace application {
             .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
         };
 
-        // Привязка текстуры глубины с картой теней
+        // Привязка текстуры глубины с картой теней.
         const VkDescriptorSetLayoutBinding shadow_sampler_binding{
             .binding = 3,
 
@@ -3940,17 +3940,20 @@ namespace application {
         bool draw_geometry = true
     ) {
 
-        // Переводим изображение в состояние записи
+        // Переводим изображение в состояние записи.
 
         const VkImageMemoryBarrier depth_barrier{
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
 
+            // Какие предыдущие операции доступа необходимо учитывать
             // При повторной генерации учитываем чтение
             // карты теней в предыдущем кадре
             .srcAccessMask = shadow_map.initialized
                 ? VK_ACCESS_SHADER_READ_BIT
                 : 0u,
 
+            // Какие последующие операции доступа синхронизируем
+			// При записи в карту теней учитываем чтение и запись
             .dstAccessMask =
                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
@@ -3969,6 +3972,7 @@ namespace application {
 
             .image = shadow_map.depth_image,
 
+            // Какую часть изображения синхронизируем
             .subresourceRange = {
                 .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
 
@@ -3999,7 +4003,7 @@ namespace application {
             1, &depth_barrier
         );
 
-        // Описываем изображение глубины
+        // Описываем изображение глубины.
 
         const VkRenderingAttachmentInfo depth_attachment{
             .sType =
@@ -4021,7 +4025,7 @@ namespace application {
             },
         };
 
-        // Описываем динамический рендеринг
+        // Описываем динамический рендеринг.
 
         const VkRenderingInfo rendering_info{
             .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
@@ -4043,7 +4047,7 @@ namespace application {
             .pDepthAttachment = &depth_attachment,
         };
 
-        // Начинаем динамический рендеринг
+        // Начинаем динамический рендеринг.
         vkCmdBeginRendering(cmd, &rendering_info);
 
         // Подключаем графический конвейер теней
@@ -4090,7 +4094,7 @@ namespace application {
             &scissor
         );
 
-        // Устанавливаем смещение глубины текущего источника
+        // Устанавливаем смещение глубины текущего источника (регулируются через интерфейс)
         vkCmdSetDepthBias(
             cmd,
             depth_bias_constant,
@@ -4116,7 +4120,7 @@ namespace application {
             VK_INDEX_TYPE_UINT32
         );
 
-        // Рисуем геометрию всей сцены
+        // Рисуем геометрию всей сцены.
 
         for (
             uint32_t i = 0;
@@ -4164,7 +4168,7 @@ namespace application {
         // Завершаем динамический рендеринг
         vkCmdEndRendering(cmd);
 
-        // Переводим карту теней в состояние чтения
+        // Переводим карту теней в состояние чтения.
 
         const VkImageMemoryBarrier sampled_barrier{
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -4426,7 +4430,7 @@ namespace application {
         vk_buffer_model_uniforms_memory =
             static_cast<uint8_t*>(model_allocation.pMappedData);
 
-        // Генерируем карту теней направленного света
+        // Генерируем карту теней направленного света (солнца).
         renderShadowMap(
             fd.command_buffer,
             shadow,
@@ -4434,7 +4438,7 @@ namespace application {
             shadow_depth_bias_slope
         );
 
-        // Генерируем карту теней прожекторного света
+        // Генерируем карту теней прожекторного света.
         renderShadowMap(
             fd.command_buffer,
             spot_shadow,
@@ -4518,7 +4522,7 @@ namespace application {
             VK_INDEX_TYPE_UINT32
         );
 
-        // Заполняем динамический UBO всех объектов сцены
+        // Заполняем динамический UBO всех объектов сцены (отрисовка объектов)
         for (uint32_t i = 0; i < scene_objects.size(); ++i) {
 
             const SceneObject& object = scene_objects[i];
